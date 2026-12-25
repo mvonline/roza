@@ -40,6 +40,23 @@ pub fn run() {
         .setup(|app| {
             let engine = AsrEngine::new(app.handle().clone());
             app.manage(engine);
+
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.with_webview(|webview| {
+                    use webkit2gtk::{PermissionRequestExt, SettingsExt, WebViewExt};
+                    let wv = webview.inner();
+                    if let Some(settings) = WebViewExt::settings(&wv) {
+                        settings.set_enable_media_stream(true);
+                        settings.set_enable_webaudio(true);
+                    }
+                    wv.connect_permission_request(|_, request| {
+                        request.allow();
+                        true
+                    });
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

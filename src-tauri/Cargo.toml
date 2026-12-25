@@ -20,6 +20,9 @@ flate2 = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tinyasr = "0.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "3.1"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
