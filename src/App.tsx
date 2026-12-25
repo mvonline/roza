@@ -21,9 +21,22 @@ import type { Language, Meeting, TranscriptSegment } from "./types";
 type Theme = "system" | "light" | "dark";
 type SegmentTranslationStatus = { message: string; retryable?: boolean };
 type TranslationEngine = "cloud" | "local";
+type LocalTranslationModel = "hy-mt3" | "nllb";
 const pageSize = 50;
 const translationLockKey = "roza-persian-translation-lock";
-const localModelVersion = "nllb-q4-v1";
+const localModelStorageKey = (model: LocalTranslationModel) => `roza-persian-model-${model}-v1`;
+const localModelMeta: Record<LocalTranslationModel, { label: string; sizeHint: string; note: string }> = {
+  "hy-mt3": {
+    label: "Tencent Hy-MT3 1.8B (Recommended)",
+    sizeHint: "~1.1 GB",
+    note: "High-quality Swedish/English → Persian via WebGPU (falls back to WASM). Best on desktop, iPad, and modern Android.",
+  },
+  nllb: {
+    label: "NLLB-200 600M (Lighter / Mobile)",
+    sizeHint: "~400 MB",
+    note: "Smaller WASM model for iPhone or low-memory devices.",
+  },
+};
 const cloudModels: Record<CloudProvider, { value: string; label: string }[]> = {
   openai: [{ value: "gpt-4.1-mini", label: "GPT-4.1 mini" }, { value: "gpt-4.1", label: "GPT-4.1" }],
   anthropic: [{ value: "claude-sonnet-4-20250514", label: "Claude Sonnet" }, { value: "claude-haiku-4-5-20251001", label: "Claude Haiku" }],
@@ -70,7 +83,11 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [translationState, setTranslationState] = useState<"off" | "loading" | "ready">("off");
   const [translationProgress, setTranslationProgress] = useState(0);
-  const [persianModelSaved, setPersianModelSaved] = useState(() => localStorage.getItem("roza-persian-model") === localModelVersion);
+  const [localModel, setLocalModel] = useState<LocalTranslationModel>(() => (localStorage.getItem("roza-local-model") as LocalTranslationModel) || "hy-mt3");
+  const [persianModelSaved, setPersianModelSaved] = useState(() => {
+    const selected = (localStorage.getItem("roza-local-model") as LocalTranslationModel) || "hy-mt3";
+    return localStorage.getItem(localModelStorageKey(selected)) === "1";
+  });
   const [cloudProvider, setCloudProvider] = useState<CloudProvider>(() => (localStorage.getItem("roza-cloud-provider") as CloudProvider) || "openrouter");
   const [cloudModel, setCloudModel] = useState(() => localStorage.getItem("roza-cloud-model") || "openrouter/free");
   const [cloudTranslating, setCloudTranslating] = useState(false);
@@ -288,7 +305,7 @@ export default function App() {
   function requestTranslation(segment: TranscriptSegment, source: Language) {
     if (translationState === "ready") {
       setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: "Translating offline…" } }));
-      translationWorker.current?.postMessage({ type: "translate", id: segment.id, text: segment.text, source: source === "sv-SE" ? "swe_Latn" : "eng_Latn" });
+      translationWorker.current?.postMessage({ type: "translate", id: segment.id, text: segment.text, source: source === "sv-SE" ? "swe_Latn" : "eng_Latn", model: localModel });
     } else {
       setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: "Download and activate the local Persian model to translate this row." } }));
     }
@@ -323,9 +340,22 @@ export default function App() {
     setSpeechEngine(engine);
     localStorage.setItem("roza-speech-engine", engine);
   }
+  function selectLocalModel(model: LocalTranslationModel) {
+    if (model === localModel) return;
+    translationWorker.current?.terminate();
+    translationWorker.current = null;
+    setTranslationState("off");
+    setTranslationProgress(0);
+    releaseTranslationLock();
+    setLocalModel(model);
+    localStorage.setItem("roza-local-model", model);
+    setPersianModelSaved(localStorage.getItem(localModelStorageKey(model)) === "1");
+  }
   async function enableTranslation() {
     if (translationState !== "off") return;
-    if (!persianModelSaved && !window.confirm("Download the offline Persian model? This one-time download is large, so Wi-Fi is recommended.")) return;
+    const selectedModel = localModel;
+    const meta = localModelMeta[selectedModel];
+    if (!persianModelSaved && !window.confirm(`Download ${meta.label} (${meta.sizeHint})? This one-time download is cached on your device, so Wi-Fi is recommended.`)) return;
     if (!claimTranslationLock()) {
       setToast("Persian translation is active in another Roza tab. Close that tab first.");
       return;
@@ -339,13 +369,13 @@ export default function App() {
       if (event.data.type === "error") {
         setTranslationState("off");
         releaseTranslationLock();
-        localStorage.removeItem("roza-persian-model");
+        localStorage.removeItem(localModelStorageKey(selectedModel));
         setPersianModelSaved(false);
         setToast(event.data.message ?? "Translation failed.");
       }
       if (event.data.type === "ready") {
         setTranslationState("ready");
-        localStorage.setItem("roza-persian-model", localModelVersion);
+        localStorage.setItem(localModelStorageKey(selectedModel), "1");
         setPersianModelSaved(true);
         setToast("Persian translation is ready");
         if (activeRef.current) {
@@ -356,12 +386,12 @@ export default function App() {
             const source = meeting?.language === "en-US" ? "eng_Latn" : "swe_Latn";
             rows
               .filter((row) => !row.translatedText && !row.deletedAt)
-              .forEach((row) => worker.postMessage({ type: "translate", id: row.id, text: row.text, source }));
+              .forEach((row) => worker.postMessage({ type: "translate", id: row.id, text: row.text, source, model: selectedModel }));
           });
         }
       }
     };
-    worker.postMessage({ type: "load" });
+    worker.postMessage({ type: "load", model: selectedModel });
   }
   async function createMeeting() {
     const now = Date.now();
@@ -872,6 +902,8 @@ export default function App() {
     const keys = await caches.keys();
     await Promise.all(keys.map((key) => caches.delete(key)));
     localStorage.removeItem("roza-persian-model");
+    localStorage.removeItem(localModelStorageKey("hy-mt3"));
+    localStorage.removeItem(localModelStorageKey("nllb"));
     localStorage.removeItem(translationLockKey);
     window.location.reload();
   }
@@ -987,9 +1019,19 @@ export default function App() {
               <strong>Persian</strong>
             </div>
             <button type="button" onClick={() => void enableTranslation()} disabled={translationState !== "off"}>
-              {translationState === "loading" ? `Downloading ${translationProgress}%` : persianModelSaved ? "✓ Persian model ready" : "Download Persian model"}
+              {translationState === "loading" ? `Downloading ${translationProgress}%` : translationState === "ready" ? "✓ Model active" : persianModelSaved ? "Activate model" : `Download (${localModelMeta[localModel].sizeHint})`}
             </button>
-            <small>{persianModelSaved ? "Saved on this device" : "Optional · no paid API"}</small>
+            <select
+              aria-label="Local translation model"
+              style={{ gridColumn: "1 / -1", fontSize: ".78rem" }}
+              value={localModel}
+              disabled={translationState === "loading"}
+              onChange={(event) => selectLocalModel(event.target.value as LocalTranslationModel)}
+            >
+              <option value="hy-mt3">{localModelMeta["hy-mt3"].label}</option>
+              <option value="nllb">{localModelMeta.nllb.label}</option>
+            </select>
+            <small>{localModelMeta[localModel].note}</small>
           </section>}
           {translationEngine === "cloud" && <section className="cloud-translation">
             <div>
