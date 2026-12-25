@@ -29,7 +29,7 @@ const localModelMeta: Record<LocalTranslationModel, { label: string; sizeHint: s
   "hy-mt3": {
     label: "Tencent Hy-MT3 1.8B (Recommended)",
     sizeHint: "~1.1 GB",
-    note: "High-quality Swedish/English → Persian via WebGPU (falls back to WASM). Best on desktop, iPad, and modern Android.",
+    note: "High-quality Swedish/English ↔ Persian via WebGPU (falls back to WASM). Best on desktop, iPad, and modern Android.",
   },
   nllb: {
     label: "NLLB-200 600M (Lighter / Mobile)",
@@ -37,6 +37,31 @@ const localModelMeta: Record<LocalTranslationModel, { label: string; sizeHint: s
     note: "Smaller WASM model for iPhone or low-memory devices.",
   },
 };
+const languageLabels: Record<Language, string> = {
+  "sv-SE": "Svenska",
+  "en-US": "English",
+  "fa-IR": "فارسی",
+};
+function translationPairFor(lang: Language) {
+  if (lang === "fa-IR") {
+    return {
+      sourceNllb: "pes_Arab" as const,
+      targetNllb: "swe_Latn" as const,
+      sourceCloud: "Persian" as const,
+      targetCloud: "Swedish" as const,
+      targetDir: "ltr" as const,
+      targetLangAttr: "sv",
+    };
+  }
+  return {
+    sourceNllb: lang === "sv-SE" ? ("swe_Latn" as const) : ("eng_Latn" as const),
+    targetNllb: "pes_Arab" as const,
+    sourceCloud: lang === "sv-SE" ? ("Swedish" as const) : ("English" as const),
+    targetCloud: "Persian" as const,
+    targetDir: "rtl" as const,
+    targetLangAttr: "fa",
+  };
+}
 const cloudModels: Record<CloudProvider, { value: string; label: string }[]> = {
   openai: [{ value: "gpt-4.1-mini", label: "GPT-4.1 mini" }, { value: "gpt-4.1", label: "GPT-4.1" }],
   anthropic: [{ value: "claude-sonnet-4-20250514", label: "Claude Sonnet" }, { value: "claude-haiku-4-5-20251001", label: "Claude Haiku" }],
@@ -304,10 +329,11 @@ export default function App() {
   }
   function requestTranslation(segment: TranscriptSegment, source: Language) {
     if (translationState === "ready") {
-      setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: "Translating offline…" } }));
-      translationWorker.current?.postMessage({ type: "translate", id: segment.id, text: segment.text, source: source === "sv-SE" ? "swe_Latn" : "eng_Latn", model: localModel });
+      const pair = translationPairFor(source);
+      setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: `Translating to ${pair.targetCloud} offline…` } }));
+      translationWorker.current?.postMessage({ type: "translate", id: segment.id, text: segment.text, source: pair.sourceNllb, target: pair.targetNllb, model: localModel });
     } else {
-      setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: "Download and activate the local Persian model to translate this row." } }));
+      setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: "Download and activate the local translation model to translate this row." } }));
     }
   }
   function claimTranslationLock() {
@@ -383,10 +409,10 @@ export default function App() {
             db.meetings.get(activeRef.current),
             db.segments.where("meetingId").equals(activeRef.current).toArray(),
           ]).then(([meeting, rows]) => {
-            const source = meeting?.language === "en-US" ? "eng_Latn" : "swe_Latn";
+            const pair = translationPairFor(meeting?.language ?? "sv-SE");
             rows
               .filter((row) => !row.translatedText && !row.deletedAt)
-              .forEach((row) => worker.postMessage({ type: "translate", id: row.id, text: row.text, source, model: selectedModel }));
+              .forEach((row) => worker.postMessage({ type: "translate", id: row.id, text: row.text, source: pair.sourceNllb, target: pair.targetNllb, model: selectedModel }));
           });
         }
       }
@@ -748,7 +774,7 @@ export default function App() {
       `# ${active.title}`,
       "",
       `- Date: ${new Date(active.createdAt).toLocaleString()}`,
-      `- Language: ${active.language === "sv-SE" ? "Swedish" : "English"}`,
+      `- Language: ${translationPairFor(active.language).sourceCloud}`,
       ...(active.labels.length ? [`- Labels: ${active.labels.join(", ")}`] : []),
       "",
       "## Transcript",
@@ -776,14 +802,15 @@ export default function App() {
     if (!active || !user) return setToast("Sign in before using cloud translation.");
     const pending = segments.filter((segment) => !segment.deletedAt && segment.text.trim() && !segment.translatedText);
     if (!pending.length) return setToast("This session is already translated.");
-    if (!window.confirm(`Send ${pending.length} transcript parts to ${cloudProvider} for Persian translation? This uses that provider's account and privacy policy.`)) return;
+    const pair = translationPairFor(active.language);
+    if (!window.confirm(`Send ${pending.length} transcript parts to ${cloudProvider} for ${pair.targetCloud} translation? This uses that provider's account and privacy policy.`)) return;
     traceTranslation(`Manual translation started for ${pending.length} rows with ${cloudProvider}/${cloudModel}`);
     setCloudTranslating(true);
     let translatedCount = 0;
     try {
       for (let index = 0; index < pending.length; index += 20) {
         const batch = pending.slice(index, index + 20);
-        const translations = await translateWithCloud(cloudProvider, cloudModel, batch.map((segment) => segment.text), active.language === "sv-SE" ? "Swedish" : "English");
+        const translations = await translateWithCloud(cloudProvider, cloudModel, batch.map((segment) => segment.text), pair.sourceCloud, pair.targetCloud);
         if (translations.length !== batch.length) throw new Error("Some transcript parts were not translated.");
         // Persist each batch as soon as it succeeds, so a later batch's failure
         // doesn't discard translations already paid for and received.
@@ -815,8 +842,9 @@ export default function App() {
     });
   }
   function queueCloudTranslation(segment: TranscriptSegment, source: Language) {
+    const pair = translationPairFor(source);
     traceTranslation(`Queued row ${segment.sequence} with ${cloudProvider}/${cloudModel}`);
-    setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: "Queued for Persian translation…" } }));
+    setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: `Queued for ${pair.targetCloud} translation…` } }));
     const task = cloudTranslationQueue.current.then(async () => {
       let lastError: unknown;
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -824,15 +852,15 @@ export default function App() {
           traceTranslation(`Row ${segment.sequence}: attempt ${attempt + 1} started`);
           setSegmentTranslationStatus((current) => ({
             ...current,
-            [segment.id]: { message: attempt === 0 ? "Translating to Persian…" : "Retrying translation…" },
+            [segment.id]: { message: attempt === 0 ? `Translating to ${pair.targetCloud}…` : "Retrying translation…" },
           }));
           const [translatedText] = await Promise.race([
-            translateWithCloud(cloudProvider, cloudModel, [segment.text], source === "sv-SE" ? "Swedish" : "English"),
+            translateWithCloud(cloudProvider, cloudModel, [segment.text], pair.sourceCloud, pair.targetCloud),
             new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error("Translation timed out.")), 45_000)),
           ]);
           if (!translatedText) throw new Error("The provider returned an empty translation.");
           await saveTranslation(segment.id, translatedText);
-          traceTranslation(`Row ${segment.sequence}: Persian translation saved`);
+          traceTranslation(`Row ${segment.sequence}: ${pair.targetCloud} translation saved`);
           setSegmentTranslationStatus((current) => {
             const next = { ...current };
             delete next[segment.id];
@@ -978,7 +1006,7 @@ export default function App() {
               <strong>{m.title}</strong>
               <span>
                 {clock(m.createdAt)} ·{" "}
-                {m.language === "sv-SE" ? "Svenska" : "English"}
+                {languageLabels[m.language] ?? m.language}
               </span>
               {m.labels.length > 0 && <small>{m.labels.join(" · ")}</small>}
             </button>
@@ -1016,7 +1044,7 @@ export default function App() {
           {translationEngine === "local" && <section className={`translation-panel ${persianModelSaved ? "translation-ready" : ""}`}>
             <div>
               <p className="eyebrow">Offline translation</p>
-              <strong>Persian</strong>
+              <strong>Persian ↔ Swedish</strong>
             </div>
             <button type="button" onClick={() => void enableTranslation()} disabled={translationState !== "off"}>
               {translationState === "loading" ? `Downloading ${translationProgress}%` : translationState === "ready" ? "✓ Model active" : persianModelSaved ? "Activate model" : `Download (${localModelMeta[localModel].sizeHint})`}
@@ -1036,7 +1064,7 @@ export default function App() {
           {translationEngine === "cloud" && <section className="cloud-translation">
             <div>
               <p className="eyebrow">High-quality cloud translation</p>
-              <strong>Translate the current session to Persian</strong>
+              <strong>Translate the current session</strong>
             </div>
             <div className="cloud-controls">
               <select value={cloudProvider} onChange={(event) => {
@@ -1184,8 +1212,9 @@ export default function App() {
                   void saveMeeting({ language: e.target.value as Language })
                 }
               >
-                <option value="sv-SE">Svenska</option>
-                <option value="en-US">English</option>
+                <option value="sv-SE">Svenska (→ فارسی)</option>
+                <option value="en-US">English (→ فارسی)</option>
+                <option value="fa-IR">فارسی (→ Svenska)</option>
               </select>
               <input
                 value={active.labels.join(", ")}
@@ -1207,7 +1236,11 @@ export default function App() {
                   ? "Live subtitles"
                   : active.status}
               </p>
-              <div className="caption">
+              <div
+                className="caption"
+                dir={active.language === "fa-IR" && !speechStatus && interim ? "rtl" : "ltr"}
+                lang={active.language === "fa-IR" && !speechStatus && interim ? "fa" : undefined}
+              >
                 {speechStatus || interim || (active.status === "recording" ? "Listening…" : "Press Start to show live subtitles.")}
               </div>
             </div>
@@ -1272,6 +1305,8 @@ export default function App() {
                       {editingSegmentId === s.id ? (
                         <textarea
                           autoFocus
+                          dir={active.language === "fa-IR" ? "rtl" : "ltr"}
+                          lang={active.language === "fa-IR" ? "fa" : undefined}
                           rows={Math.max(2, Math.ceil(s.text.length / 55))}
                           value={s.text}
                           onChange={(e) => void edit(s, e.target.value)}
@@ -1280,13 +1315,23 @@ export default function App() {
                       ) : (
                         <p
                           className="segment-text"
+                          dir={active.language === "fa-IR" ? "rtl" : "ltr"}
+                          lang={active.language === "fa-IR" ? "fa" : undefined}
                           title="Tap to edit"
                           onClick={() => setEditingSegmentId(s.id)}
                         >
                           {s.text}
                         </p>
                       )}
-                      {s.translatedText && <p className="translated-text" dir="rtl" lang="fa">{s.translatedText}</p>}
+                      {s.translatedText && (
+                        <p
+                          className="translated-text"
+                          dir={translationPairFor(active.language).targetDir}
+                          lang={translationPairFor(active.language).targetLangAttr}
+                        >
+                          {s.translatedText}
+                        </p>
+                      )}
                       {!s.translatedText && segmentTranslationStatus[s.id] && (
                         <div className="translation-status">
                           <span>{segmentTranslationStatus[s.id].message}</span>

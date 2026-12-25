@@ -1,4 +1,4 @@
-export type Language = "sv-SE" | "en-US";
+export type Language = "sv-SE" | "en-US" | "fa-IR";
 
 export type MeetingStatus = "recording" | "paused" | "interrupted" | "complete";
 

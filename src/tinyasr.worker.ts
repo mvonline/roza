@@ -30,6 +30,12 @@ const LANGUAGE_MODELS: Record<Language, ModelSpec> = {
     label: "English",
     approxMb: 33.4,
   },
+  "fa-IR": {
+    file: "fa.tzf",
+    lang: "fa",
+    label: "Persian",
+    approxMb: 35.8,
+  },
 };
 
 type TinyAsrExports = {

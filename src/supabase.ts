@@ -28,11 +28,18 @@ export async function currentUser() {
 }
 
 export type CloudProvider = "openai" | "anthropic" | "gemini" | "openrouter";
+export type CloudLanguageName = "Swedish" | "English" | "Persian";
 
-export async function translateWithCloud(provider: CloudProvider, model: string, texts: string[], sourceLanguage: "Swedish" | "English") {
+export async function translateWithCloud(
+  provider: CloudProvider,
+  model: string,
+  texts: string[],
+  sourceLanguage: CloudLanguageName,
+  targetLanguage: "Persian" | "Swedish" = "Persian",
+) {
   if (!supabase) throw new Error("Cloud translation is not configured yet.");
   const { data, error } = await supabase.functions.invoke("translate", {
-    body: { provider, model, texts, sourceLanguage }
+    body: { provider, model, texts, sourceLanguage, targetLanguage }
   });
   if (error) {
     const context = (error as Error & { context?: Response }).context;

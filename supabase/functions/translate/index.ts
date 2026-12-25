@@ -8,7 +8,13 @@ const corsHeaders = {
 };
 
 type Provider = "openai" | "anthropic" | "gemini" | "openrouter";
-type RequestBody = { provider: Provider; model: string; texts: string[]; sourceLanguage: "Swedish" | "English" };
+type RequestBody = {
+  provider: Provider;
+  model: string;
+  texts: string[];
+  sourceLanguage: "Swedish" | "English" | "Persian";
+  targetLanguage?: "Persian" | "Swedish";
+};
 
 const allowedModels: Record<Provider, string[]> = {
   openai: ["gpt-4.1-mini", "gpt-4.1"],
@@ -106,10 +112,19 @@ Deno.serve(async (request) => {
     const allowedEmails = (Deno.env.get("CLOUD_TRANSLATION_ALLOWED_EMAILS") || "").split(",").map((email) => email.trim().toLowerCase()).filter(Boolean);
     if (!user.email || !allowedEmails.includes(user.email.toLowerCase())) return response({ error: "Cloud translation is not enabled for this account." }, 403);
     const body = await request.json() as RequestBody;
-    if (!allowedModels[body.provider]?.includes(body.model) || !Array.isArray(body.texts) || body.texts.length < 1 || body.texts.length > 20 || body.texts.some((text) => typeof text !== "string") || !["Swedish", "English"].includes(body.sourceLanguage)) return response({ error: "Invalid translation request." }, 400);
+    const targetLanguage = body.targetLanguage ?? (body.sourceLanguage === "Persian" ? "Swedish" : "Persian");
+    if (
+      !allowedModels[body.provider]?.includes(body.model) ||
+      !Array.isArray(body.texts) ||
+      body.texts.length < 1 ||
+      body.texts.length > 20 ||
+      body.texts.some((text) => typeof text !== "string") ||
+      !["Swedish", "English", "Persian"].includes(body.sourceLanguage) ||
+      !["Persian", "Swedish"].includes(targetLanguage)
+    ) return response({ error: "Invalid translation request." }, 400);
     const texts = body.texts.map((text) => text.trim());
     if (texts.join("").length > 24000) return response({ error: "Translation batch is too long." }, 400);
-    const prompt = `Translate each ${body.sourceLanguage} transcript part below into natural Persian. Preserve names, textile terminology, and the array order. Return only a JSON array of Persian strings, with exactly ${texts.length} entries.\n\n${JSON.stringify(texts)}`;
+    const prompt = `Translate each ${body.sourceLanguage} transcript part below into natural ${targetLanguage}. Preserve names, textile terminology, and the array order. Return only a JSON array of ${targetLanguage} strings, with exactly ${texts.length} entries.\n\n${JSON.stringify(texts)}`;
     const translations = extractTranslations(await requestProvider(body.provider, body.model, prompt), texts.length);
     if (translations.length !== texts.length) throw new Error("Provider returned the wrong number of translations.");
     return response({ translations });

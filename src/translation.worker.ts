@@ -1,4 +1,5 @@
 export type LocalTranslationModel = "hy-mt3" | "nllb";
+export type NllbLanguage = "swe_Latn" | "eng_Latn" | "pes_Arab";
 
 type LoadRequest = {
   type: "load";
@@ -9,7 +10,8 @@ type TranslateRequest = {
   type: "translate";
   id: string;
   text: string;
-  source: "swe_Latn" | "eng_Latn";
+  source: NllbLanguage;
+  target?: NllbLanguage;
   model: LocalTranslationModel;
 };
 
@@ -93,8 +95,10 @@ async function loadTranslator(model: LocalTranslationModel): Promise<LoadedEngin
 }
 
 async function runTranslate(engine: LoadedEngine, req: TranslateRequest): Promise<string> {
+  const target: NllbLanguage = req.target ?? "pes_Arab";
   if (engine.model === "hy-mt3") {
-    const prompt = `Translate the following text into Persian. Note that you should only output the translated result without any additional explanation:\n\n${req.text}`;
+    const targetName = target === "swe_Latn" ? "Swedish" : "Persian";
+    const prompt = `Translate the following text into ${targetName}. Note that you should only output the translated result without any additional explanation:\n\n${req.text}`;
     const maxNewTokens = Math.min(512, Math.max(96, Math.ceil(req.text.length * 2.5)));
     const output = await engine.pipe([{ role: "user", content: prompt }], {
       max_new_tokens: maxNewTokens,
@@ -110,7 +114,7 @@ async function runTranslate(engine: LoadedEngine, req: TranslateRequest): Promis
 
   const output = await engine.pipe(req.text, {
     src_lang: req.source,
-    tgt_lang: "pes_Arab",
+    tgt_lang: target,
   });
   return String(output?.[0]?.translation_text ?? "").trim();
 }
