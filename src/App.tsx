@@ -587,6 +587,9 @@ export default function App() {
       tinyAsr.current = null;
       await session.stop().catch(() => undefined);
     }
+    if (status === "complete") {
+      terminateTinyAsrWorker();
+    }
     setStartingSpeech(false);
     setSpeechStatus("");
     setInterim("");
@@ -647,6 +650,7 @@ export default function App() {
       tinyAsr.current = null;
       await session.stop().catch(() => undefined);
     }
+    terminateTinyAsrWorker();
     setStartingSpeech(false);
     setSpeechStatus("");
     setActiveId(null);

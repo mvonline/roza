@@ -4,6 +4,9 @@ const MODEL_CACHE_NAME = "roza-tinyasr-v1";
 const HF_MODELS_BASE = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/";
 const VAD_FILE = "silero_vad.onnx";
 const BEAM_WIDTH = 1; // Greedy full-context pass (~20% faster in WASM)
+const SAMPLE_RATE = 16000;
+const SESSION_ROTATE_SOFT_SAMPLES = 28 * SAMPLE_RATE; // Rotate cleanly at next boundary after 28s
+const SESSION_ROTATE_HARD_SAMPLES = 34 * SAMPLE_RATE; // Force rotate by 34s to bound WASM RAM
 const MIN_SENTENCE_WORDS = 6;
 const MIN_SENTENCE_CHARS = 35;
 const MAX_SEGMENT_WORDS = 36;
@@ -50,6 +53,7 @@ type TinyAsrExports = {
     errPtr: number,
     errLen: number,
   ) => number;
+  tinyasr_free: (modelsPtr: number) => void;
   tinyasr_clock: () => number;
   tinyasr_session_new: (
     modelsPtr: number,
@@ -85,8 +89,11 @@ type WorkerMessage =
 
 let exportsRef: TinyAsrExports | null = null;
 let vadBytes: Uint8Array | null = null;
-const loadedModels = new Map<string, number>();
+let activeModelFile: string | null = null;
+let activeModelPtr = 0;
+let activeLangCode = "";
 let activeSession = 0;
+let sessionSamples = 0;
 let flushedWordCount = 0;
 let pendingWords: TinyAsrWord[] = [];
 let latestPartialWords: TinyAsrWord[] = [];
@@ -258,8 +265,16 @@ async function ensureEngine(wasmBaseUrl: string) {
 
 async function ensureModel(language: Language): Promise<{ ptr: number; spec: ModelSpec }> {
   const spec = LANGUAGE_MODELS[language];
-  const existing = loadedModels.get(spec.file);
-  if (existing) return { ptr: existing, spec };
+  if (activeModelFile === spec.file && activeModelPtr) {
+    return { ptr: activeModelPtr, spec };
+  }
+
+  // Keep only one language model in WASM memory at a time to bound RAM usage on mobile.
+  if (activeModelPtr && exportsRef) {
+    exportsRef.tinyasr_free(activeModelPtr);
+    activeModelPtr = 0;
+    activeModelFile = null;
+  }
 
   postMessage({
     type: "progress",
@@ -310,7 +325,8 @@ async function ensureModel(language: Language): Promise<{ ptr: number; spec: Mod
     throw new Error(errMsg || `Could not initialize ${spec.label} speech model.`);
   }
 
-  loadedModels.set(spec.file, modelPtr);
+  activeModelFile = spec.file;
+  activeModelPtr = modelPtr;
   postMessage({ type: "event", event: `TinyASR ${spec.label} model loaded` });
   return { ptr: modelPtr, spec };
 }
@@ -408,9 +424,37 @@ function handleEventsJson(rawJson: string) {
   }
 }
 
+function openSession(modelPtr: number, langCode: string) {
+  const langBuf = allocCStr(langCode);
+  const errPtr = exportsRef!.tinyasr_alloc(512);
+  mem()[errPtr] = 0;
+  const session = exportsRef!.tinyasr_session_new(
+    modelPtr,
+    langBuf[0],
+    exportsRef!.tinyasr_clock(),
+    BEAM_WIDTH,
+    0,
+    errPtr,
+    512,
+  );
+  freeBytes(langBuf);
+  const errMsg = readCStr(errPtr);
+  exportsRef!.tinyasr_dealloc(errPtr, 512);
+  if (!session) {
+    throw new Error(errMsg || "Could not start TinyASR recognition session.");
+  }
+  activeSession = session;
+  activeLangCode = langCode;
+  sessionSamples = 0;
+  flushedWordCount = 0;
+  pendingWords = [];
+  latestPartialWords = [];
+}
+
 function finishSession() {
   clearSilenceTimer();
   if (!activeSession || !exportsRef) {
+    sessionSamples = 0;
     pendingWords = [];
     latestPartialWords = [];
     flushedWordCount = 0;
@@ -423,11 +467,23 @@ function finishSession() {
   } finally {
     exportsRef.tinyasr_session_free(activeSession);
     activeSession = 0;
+    sessionSamples = 0;
     flushedWordCount = 0;
     pendingWords = [];
     latestPartialWords = [];
     postMessage({ type: "interim", text: "" });
   }
+}
+
+function rotateSession() {
+  if (!activeSession || !activeModelPtr || !activeLangCode) return;
+  const seconds = Math.round(sessionSamples / SAMPLE_RATE);
+  finishSession();
+  openSession(activeModelPtr, activeLangCode);
+  postMessage({
+    type: "event",
+    event: `TinyASR session reset after ${seconds}s to free memory`,
+  });
 }
 
 self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
@@ -444,38 +500,28 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
       finishSession();
       await ensureEngine(msg.wasmBaseUrl);
       const { ptr, spec } = await ensureModel(msg.language);
-      const langBuf = allocCStr(spec.lang);
-      const errPtr = exportsRef!.tinyasr_alloc(512);
-      mem()[errPtr] = 0;
-      const session = exportsRef!.tinyasr_session_new(
-        ptr,
-        langBuf[0],
-        exportsRef!.tinyasr_clock(),
-        BEAM_WIDTH,
-        0,
-        errPtr,
-        512,
-      );
-      freeBytes(langBuf);
-      const errMsg = readCStr(errPtr);
-      exportsRef!.tinyasr_dealloc(errPtr, 512);
-      if (!session) {
-        throw new Error(errMsg || "Could not start TinyASR recognition session.");
-      }
-      activeSession = session;
-      flushedWordCount = 0;
-      pendingWords = [];
-      latestPartialWords = [];
+      openSession(ptr, spec.lang);
       postMessage({ type: "started", language: msg.language });
       return;
     }
 
     if (msg.type === "audio") {
       if (!activeSession || !exportsRef) return;
+      sessionSamples += msg.pcm.length;
       const json = readCStr(
         withPcm(msg.pcm, (ptr) => exportsRef!.tinyasr_session_push(activeSession, ptr, msg.pcm.length)),
       );
       handleEventsJson(json);
+
+      // Periodically recycle the TinyASR session (~30s) so WASM audio/decoder buffers are freed.
+      const softReady =
+        sessionSamples >= SESSION_ROTATE_SOFT_SAMPLES &&
+        !latestPartialWords.length &&
+        !pendingWords.length;
+      const hardReady = sessionSamples >= SESSION_ROTATE_HARD_SAMPLES;
+      if (softReady || hardReady) {
+        rotateSession();
+      }
       return;
     }
 
