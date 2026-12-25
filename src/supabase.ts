@@ -7,17 +7,18 @@ const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
 
 export const supabase: SupabaseClient | null = url && key ? createClient(url, key) : null;
 
-export async function sendSignInLink(email: string) {
+export async function signInWithPassword(email: string, password: string) {
   if (!supabase) throw new Error("Cloud sync is not configured yet.");
-  const { error } = await supabase.auth.signInWithOtp({ email, options: { emailRedirectTo: window.location.origin } });
-  if (error) throw error;
-}
-
-export async function verifySignInCode(email: string, token: string) {
-  if (!supabase) throw new Error("Cloud sync is not configured yet.");
-  const { data, error } = await supabase.auth.verifyOtp({ email, token, type: "email" });
+  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
   if (error) throw error;
   return data.user;
+}
+
+export async function signUpWithPassword(email: string, password: string) {
+  if (!supabase) throw new Error("Cloud sync is not configured yet.");
+  const { data, error } = await supabase.auth.signUp({ email, password });
+  if (error) throw error;
+  return { user: data.user, needsConfirmation: !data.session };
 }
 
 export async function currentUser() {

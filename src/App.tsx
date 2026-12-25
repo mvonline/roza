@@ -15,7 +15,7 @@ import {
   type SpeechEngine,
   type TinyAsrSession,
 } from "./speech";
-import { currentUser, sendSignInLink, supabase, sync, translateWithCloud, verifySignInCode, type CloudProvider } from "./supabase";
+import { currentUser, signInWithPassword, signUpWithPassword, supabase, sync, translateWithCloud, type CloudProvider } from "./supabase";
 import type { Language, Meeting, TranscriptSegment } from "./types";
 
 type Theme = "system" | "light" | "dark";
@@ -59,8 +59,9 @@ export default function App() {
   const [translationLog, setTranslationLog] = useState<string[]>([]);
   const [user, setUser] = useState<User | null>(null);
   const [email, setEmail] = useState("");
-  const [signInCode, setSignInCode] = useState("");
-  const [signInState, setSignInState] = useState<"idle" | "sending" | "sent" | "verifying">("idle");
+  const [password, setPassword] = useState("");
+  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
+  const [signInState, setSignInState] = useState<"idle" | "working">("idle");
   const [signInMessage, setSignInMessage] = useState("");
   const [syncState, setSyncState] = useState(
     supabase ? "Sign in to sync" : "Saved on this device",
@@ -829,35 +830,36 @@ export default function App() {
     }
     queueCloudTranslation(segment, meeting.language);
   }
-  async function signIn(event: React.FormEvent) {
+  async function submitAuth(event: React.FormEvent) {
     event.preventDefault();
-    setSignInState("sending");
+    setSignInState("working");
     setSignInMessage("");
-    setToast("Sending sign-in email…");
     try {
-      await sendSignInLink(email.trim());
-      setSignInState("sent");
-      setSignInMessage(`Sign-in email sent to ${email.trim()}.`);
-      setToast("Sign-in email sent. Check your inbox.");
+      if (authMode === "signin") {
+        const account = await signInWithPassword(email.trim(), password);
+        setUser(account);
+        setPassword("");
+        setSignInMessage("");
+        setToast("Signed in");
+        if (account) void runSync(account);
+      } else {
+        const { user: account, needsConfirmation } = await signUpWithPassword(email.trim(), password);
+        setPassword("");
+        if (needsConfirmation) {
+          setSignInMessage("Account created. Disable 'Confirm email' in Supabase Auth settings (or confirm the email) to sign in without an email service.");
+          setToast("Account created");
+        } else {
+          setUser(account);
+          setToast("Account created and signed in");
+          if (account) void runSync(account);
+        }
+      }
     } catch (error) {
-      setSignInState("idle");
-      const text = error instanceof Error ? error.message : "Could not send the sign-in email.";
+      const text = error instanceof Error ? error.message : "Authentication failed.";
       setSignInMessage(text);
       setToast(text);
-    }
-  }
-  async function verifyCode(event: React.FormEvent) {
-    event.preventDefault();
-    setSignInState("verifying");
-    setSignInMessage("");
-    try {
-      const account = await verifySignInCode(email.trim(), signInCode.trim());
-      setUser(account);
-      setSignInMessage("Signed in. Syncing your sessions…");
-      if (account) void runSync(account);
-    } catch (error) {
-      setSignInState("sent");
-      setSignInMessage(error instanceof Error ? error.message : "That code could not be verified.");
+    } finally {
+      setSignInState("idle");
     }
   }
 
@@ -1038,22 +1040,45 @@ export default function App() {
               </>
             ) : (
               <>
-                <form onSubmit={signIn}>
+                <form onSubmit={submitAuth}>
                   <input
                     type="email"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="Email for sync"
+                    placeholder="Email"
                     autoComplete="email"
                     required
                   />
-                  <button type="submit" disabled={signInState === "sending" || signInState === "verifying"}>{signInState === "sending" ? "Sending…" : "Send sign-in email"}</button>
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Password"
+                    autoComplete={authMode === "signin" ? "current-password" : "new-password"}
+                    minLength={6}
+                    required
+                  />
+                  <button type="submit" disabled={signInState === "working"}>
+                    {signInState === "working"
+                      ? authMode === "signin"
+                        ? "Signing in…"
+                        : "Creating account…"
+                      : authMode === "signin"
+                        ? "Sign in"
+                        : "Create account"}
+                  </button>
                 </form>
-                {signInState === "sent" && <form className="sign-in-code" onSubmit={verifyCode}>
-                  <input value={signInCode} onChange={(e) => setSignInCode(e.target.value)} placeholder="Email code (if provided)" inputMode="numeric" autoComplete="one-time-code" />
-                  <button className="quiet" disabled={!signInCode}>Verify code</button>
-                </form>}
-                {signInMessage && <p className="sign-in-message">{signInMessage} {signInState === "sent" && "Open the email on this device. On iPad, Safari is more reliable than the installed app for magic links."}</p>}
+                <button
+                  type="button"
+                  className="quiet cache-reset"
+                  onClick={() => {
+                    setAuthMode((mode) => (mode === "signin" ? "signup" : "signin"));
+                    setSignInMessage("");
+                  }}
+                >
+                  {authMode === "signin" ? "Create an account" : "Already have an account? Sign in"}
+                </button>
+                {signInMessage && <p className="sign-in-message">{signInMessage}</p>}
               </>
             )
           ) : (
