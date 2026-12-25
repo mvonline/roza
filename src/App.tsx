@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { User } from "@supabase/supabase-js";
-import { db, normalize, queueSync, rebuildMeetingSearch } from "./db";
+import { db, normalize, rebuildMeetingSearch } from "./db";
 import {
   createRecognizer,
   hasSpeechRecognition,
@@ -15,12 +14,10 @@ import {
   type SpeechEngine,
   type TinyAsrSession,
 } from "./speech";
-import { currentUser, signInWithPassword, signUpWithPassword, supabase, sync, translateWithCloud, type CloudProvider } from "./supabase";
 import type { Language, Meeting, TranscriptSegment } from "./types";
 
 type Theme = "system" | "light" | "dark";
 type SegmentTranslationStatus = { message: string; retryable?: boolean };
-type TranslationEngine = "cloud" | "local";
 type LocalTranslationModel = "hy-mt3" | "nllb";
 const pageSize = 50;
 const translationLockKey = "roza-persian-translation-lock";
@@ -47,8 +44,8 @@ function translationPairFor(lang: Language) {
     return {
       sourceNllb: "pes_Arab" as const,
       targetNllb: "swe_Latn" as const,
-      sourceCloud: "Persian" as const,
-      targetCloud: "Swedish" as const,
+      sourceName: "Persian" as const,
+      targetName: "Swedish" as const,
       targetDir: "ltr" as const,
       targetLangAttr: "sv",
     };
@@ -56,18 +53,12 @@ function translationPairFor(lang: Language) {
   return {
     sourceNllb: lang === "sv-SE" ? ("swe_Latn" as const) : ("eng_Latn" as const),
     targetNllb: "pes_Arab" as const,
-    sourceCloud: lang === "sv-SE" ? ("Swedish" as const) : ("English" as const),
-    targetCloud: "Persian" as const,
+    sourceName: lang === "sv-SE" ? ("Swedish" as const) : ("English" as const),
+    targetName: "Persian" as const,
     targetDir: "rtl" as const,
     targetLangAttr: "fa",
   };
 }
-const cloudModels: Record<CloudProvider, { value: string; label: string }[]> = {
-  openai: [{ value: "gpt-4.1-mini", label: "GPT-4.1 mini" }, { value: "gpt-4.1", label: "GPT-4.1" }],
-  anthropic: [{ value: "claude-sonnet-4-20250514", label: "Claude Sonnet" }, { value: "claude-haiku-4-5-20251001", label: "Claude Haiku" }],
-  gemini: [{ value: "gemini-2.5-flash", label: "Gemini 2.5 Flash" }, { value: "gemini-2.5-pro", label: "Gemini 2.5 Pro" }],
-  openrouter: [{ value: "openrouter/free", label: "Free model router" }, { value: "google/gemini-2.5-flash", label: "Gemini 2.5 Flash" }, { value: "anthropic/claude-sonnet-4", label: "Claude Sonnet" }, { value: "openai/gpt-4.1", label: "GPT-4.1" }]
-};
 const dateTitle = () =>
   new Intl.DateTimeFormat(undefined, {
     dateStyle: "medium",
@@ -90,20 +81,11 @@ export default function App() {
   const [labelFilter, setLabelFilter] = useState<string | null>(null);
   const [labels, setLabels] = useState<string[]>([]);
   const [page, setPage] = useState(1);
-  const [language, setLanguage] = useState<Language>("sv-SE");
+  const [language] = useState<Language>("sv-SE");
   const [interim, setInterim] = useState("");
   const [message, setMessage] = useState("");
   const [speechLog, setSpeechLog] = useState<string[]>([]);
   const [translationLog, setTranslationLog] = useState<string[]>([]);
-  const [user, setUser] = useState<User | null>(null);
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
-  const [signInState, setSignInState] = useState<"idle" | "working">("idle");
-  const [signInMessage, setSignInMessage] = useState("");
-  const [syncState, setSyncState] = useState(
-    supabase ? "Sign in to sync" : "Saved on this device",
-  );
   const [toast, setToast] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [translationState, setTranslationState] = useState<"off" | "loading" | "ready">("off");
@@ -113,10 +95,6 @@ export default function App() {
     const selected = (localStorage.getItem("roza-local-model") as LocalTranslationModel) || "hy-mt3";
     return localStorage.getItem(localModelStorageKey(selected)) === "1";
   });
-  const [cloudProvider, setCloudProvider] = useState<CloudProvider>(() => (localStorage.getItem("roza-cloud-provider") as CloudProvider) || "openrouter");
-  const [cloudModel, setCloudModel] = useState(() => localStorage.getItem("roza-cloud-model") || "openrouter/free");
-  const [cloudTranslating, setCloudTranslating] = useState(false);
-  const [translationEngine, setTranslationEngine] = useState<TranslationEngine>(() => (localStorage.getItem("roza-translation-engine") as TranslationEngine) || "cloud");
   const [speechEngine, setSpeechEngine] = useState<SpeechEngine>(() => (localStorage.getItem("roza-speech-engine") as SpeechEngine) || "tinyasr");
   const [speechStatus, setSpeechStatus] = useState("");
   const [startingSpeech, setStartingSpeech] = useState(false);
@@ -131,10 +109,7 @@ export default function App() {
   const recognitionStarting = useRef(false);
   const translationWorker = useRef<Worker | null>(null);
   const tabId = useRef(crypto.randomUUID());
-  const syncInFlight = useRef<Promise<void> | null>(null);
-  const syncRequested = useRef(false);
   const meetingSaveInFlight = useRef<Promise<void>>(Promise.resolve());
-  const cloudTranslationQueue = useRef<Promise<void>>(Promise.resolve());
   const pausingRecordings = useRef<Promise<void> | null>(null);
   const pauseOpenRecordingsRef = useRef<(reason: string) => Promise<void>>(async () => undefined);
   const restartAttempts = useRef(0);
@@ -191,34 +166,6 @@ export default function App() {
       rows.sort((a, b) => a.createdAt - b.createdAt || a.sequence - b.sequence),
     );
   }, []);
-  const runSync = useCallback(
-    (account: User) => {
-      syncRequested.current = true;
-      if (syncInFlight.current) return syncInFlight.current;
-      const task = (async () => {
-      try {
-        do {
-          syncRequested.current = false;
-          setSyncState("Syncing");
-          setToast("Syncing your sessions…");
-          await sync(account);
-        } while (syncRequested.current);
-        setSyncState("Synced");
-        setToast("Sync complete");
-        await loadMeetings();
-        await loadSegments(activeRef.current);
-      } catch {
-        setSyncState("Needs attention");
-        setToast("Sync failed. Your changes remain saved on this device.");
-      } finally {
-        syncInFlight.current = null;
-      }
-      })();
-      syncInFlight.current = task;
-      return task;
-    },
-    [loadMeetings, loadSegments],
-  );
   const pauseOpenRecordings = useCallback(async (reason: string) => {
     if (pausingRecordings.current) return pausingRecordings.current;
     const task = (async () => {
@@ -237,16 +184,14 @@ export default function App() {
       const recordings = await db.meetings.where("status").equals("recording").filter((meeting) => !meeting.deletedAt).toArray();
       if (!recordings.length) return;
       const updatedAt = Date.now();
-      await db.transaction("rw", db.meetings, db.syncOperations, async () => {
+      await db.transaction("rw", db.meetings, async () => {
         for (const meeting of recordings) {
           await db.meetings.put({ ...meeting, status: "paused", updatedAt });
-          await queueSync("meeting", meeting.id, "upsert");
         }
       });
       traceSpeech(`Recording paused: ${reason}`);
       await loadMeetings();
       await loadSegments(activeRef.current);
-      if (user) void runSync(user);
     })();
     pausingRecordings.current = task.catch(() => undefined);
     try {
@@ -256,7 +201,7 @@ export default function App() {
     } finally {
       pausingRecordings.current = null;
     }
-  }, [loadMeetings, loadSegments, runSync, traceSpeech, user]);
+  }, [loadMeetings, loadSegments, traceSpeech]);
   useEffect(() => {
     pauseOpenRecordingsRef.current = pauseOpenRecordings;
   }, [pauseOpenRecordings]);
@@ -296,23 +241,6 @@ export default function App() {
     activeRef.current = activeId;
     void loadSegments(activeId);
   }, [activeId, loadSegments]);
-  useEffect(() => {
-    void currentUser().then((account) => {
-      setUser(account);
-      if (account) void runSync(account);
-    });
-    if (!supabase) return;
-    const { data } = supabase.auth.onAuthStateChange((_e, session) => {
-      setUser(session?.user ?? null);
-      if (session?.user) void runSync(session.user);
-    });
-    return () => data.subscription.unsubscribe();
-  }, [runSync]);
-  useEffect(() => {
-    const online = () => user && void runSync(user);
-    addEventListener("online", online);
-    return () => removeEventListener("online", online);
-  }, [runSync, user]);
 
   const active = meetings.find((m) => m.id === activeId) || null;
   async function saveTranslation(id: string, translatedText: string) {
@@ -324,16 +252,14 @@ export default function App() {
       delete next[id];
       return next;
     });
-    if (user) { await queueSync("segment", id, "upsert"); void runSync(user); }
     await loadSegments(segment.meetingId);
   }
   function requestTranslation(segment: TranscriptSegment, source: Language) {
     if (translationState === "ready") {
       const pair = translationPairFor(source);
-      setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: `Translating to ${pair.targetCloud} offline…` } }));
+      traceTranslation(`Translating row ${segment.sequence} (${pair.sourceName} → ${pair.targetName})`);
+      setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: `Translating to ${pair.targetName} offline…` } }));
       translationWorker.current?.postMessage({ type: "translate", id: segment.id, text: segment.text, source: pair.sourceNllb, target: pair.targetNllb, model: localModel });
-    } else {
-      setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: "Download and activate the local translation model to translate this row." } }));
     }
   }
   function claimTranslationLock() {
@@ -346,16 +272,6 @@ export default function App() {
   function releaseTranslationLock() {
     const raw = localStorage.getItem(translationLockKey);
     if (raw && JSON.parse(raw).tabId === tabId.current) localStorage.removeItem(translationLockKey);
-  }
-  function selectTranslationEngine(engine: TranslationEngine) {
-    if (engine === "cloud") {
-      translationWorker.current?.terminate();
-      translationWorker.current = null;
-      setTranslationState("off");
-      releaseTranslationLock();
-    }
-    setTranslationEngine(engine);
-    localStorage.setItem("roza-translation-engine", engine);
   }
   function selectSpeechEngine(engine: SpeechEngine) {
     if (engine === "browser") {
@@ -423,7 +339,6 @@ export default function App() {
     const now = Date.now();
     const meeting: Meeting = {
       id: crypto.randomUUID(),
-      userId: user?.id,
       title: dateTitle(),
       createdAt: now,
       updatedAt: now,
@@ -436,11 +351,9 @@ export default function App() {
       "rw",
       db.meetings,
       db.searchEntries,
-      db.syncOperations,
       async () => {
         await db.meetings.add(meeting);
         await rebuildMeetingSearch(meeting);
-        if (user) await queueSync("meeting", meeting.id, "upsert");
       },
     );
     setSearch("");
@@ -448,7 +361,6 @@ export default function App() {
     setActiveId(meeting.id);
     setSidebarOpen(false);
     await loadMeetings();
-    if (user) void runSync(user);
   }
   async function saveMeeting(changes: Partial<Meeting>) {
     const meetingId = activeRef.current;
@@ -458,13 +370,11 @@ export default function App() {
       if (!current || current.deletedAt) return;
       const next = { ...current, ...changes, updatedAt: Date.now() };
       setMeetings((items) => items.map((meeting) => (meeting.id === next.id ? next : meeting)).sort((a, b) => b.createdAt - a.createdAt));
-      await db.transaction("rw", db.meetings, db.searchEntries, db.syncOperations, async () => {
+      await db.transaction("rw", db.meetings, db.searchEntries, async () => {
         await db.meetings.put(next);
         await rebuildMeetingSearch(next);
-        if (user) await queueSync("meeting", next.id, "upsert");
       });
       await loadMeetings();
-      if (user) void runSync(user);
     });
     meetingSaveInFlight.current = task.catch(() => undefined);
     await task;
@@ -480,7 +390,6 @@ export default function App() {
       db.meetings,
       db.segments,
       db.searchEntries,
-      db.syncOperations,
       async () => {
         const meeting = await db.meetings.get(meetingId);
         if (!meeting) return;
@@ -511,24 +420,14 @@ export default function App() {
           normalizedText: normalize(text),
           preview: text,
         });
-        if (user) {
-          await queueSync("meeting", meetingId, "upsert");
-          await queueSync("segment", segment.id, "upsert");
-        }
       },
     );
     setInterim("");
     await loadSegments(meetingId);
     await loadMeetings();
     if (saved) {
-      if (translationEngine === "cloud" && user) scheduleCloudTranslation(saved, source);
-      if (translationEngine === "cloud" && !user) {
-        const savedId = saved.id;
-        setSegmentTranslationStatus((current) => ({ ...current, [savedId]: { message: "Sign in to translate this row with Cloud AI." } }));
-      }
-      if (translationEngine === "local") requestTranslation(saved, source);
+      requestTranslation(saved, source);
     }
-    if (user) void runSync(user);
   }
   function beginRecognition(language: Language) {
     if (stopped.current || recognitionStarting.current) return;
@@ -707,7 +606,6 @@ export default function App() {
       "rw",
       db.segments,
       db.searchEntries,
-      db.syncOperations,
       async () => {
         await db.segments.put(next);
         await db.searchEntries.put({
@@ -718,11 +616,9 @@ export default function App() {
           normalizedText: normalize(text),
           preview: text,
         });
-        if (user) await queueSync("segment", segment.id, "upsert");
       },
     );
     await loadSegments(segment.meetingId);
-    if (user) void runSync(user);
   }
   async function deleteMeeting() {
     if (!active || !window.confirm(`Delete “${active.title}”?`)) return;
@@ -736,14 +632,11 @@ export default function App() {
       "rw",
       db.meetings,
       db.segments,
-      db.syncOperations,
       async () => {
         await db.meetings.put(meeting);
         for (const segment of meetingSegments) {
           await db.segments.put({ ...segment, deletedAt: now, updatedAt: now });
-          if (user) await queueSync("segment", segment.id, "delete");
         }
-        if (user) await queueSync("meeting", meeting.id, "delete");
       },
     );
     stopped.current = true;
@@ -758,7 +651,6 @@ export default function App() {
     setSpeechStatus("");
     setActiveId(null);
     await loadMeetings();
-    if (user) void runSync(user);
   }
   async function exportMeeting() {
     if (!active) return;
@@ -774,7 +666,7 @@ export default function App() {
       `# ${active.title}`,
       "",
       `- Date: ${new Date(active.createdAt).toLocaleString()}`,
-      `- Language: ${translationPairFor(active.language).sourceCloud}`,
+      `- Language: ${translationPairFor(active.language).sourceName}`,
       ...(active.labels.length ? [`- Labels: ${active.labels.join(", ")}`] : []),
       "",
       "## Transcript",
@@ -798,130 +690,14 @@ export default function App() {
     URL.revokeObjectURL(url);
     setToast("Transcript exported");
   }
-  async function translateSessionWithCloud() {
-    if (!active || !user) return setToast("Sign in before using cloud translation.");
+  function translatePendingOffline() {
+    if (!active) return setToast("Open a session first.");
+    if (translationState !== "ready") return setToast("Activate the offline translation model first.");
     const pending = segments.filter((segment) => !segment.deletedAt && segment.text.trim() && !segment.translatedText);
-    if (!pending.length) return setToast("This session is already translated.");
-    const pair = translationPairFor(active.language);
-    if (!window.confirm(`Send ${pending.length} transcript parts to ${cloudProvider} for ${pair.targetCloud} translation? This uses that provider's account and privacy policy.`)) return;
-    traceTranslation(`Manual translation started for ${pending.length} rows with ${cloudProvider}/${cloudModel}`);
-    setCloudTranslating(true);
-    let translatedCount = 0;
-    try {
-      for (let index = 0; index < pending.length; index += 20) {
-        const batch = pending.slice(index, index + 20);
-        const translations = await translateWithCloud(cloudProvider, cloudModel, batch.map((segment) => segment.text), pair.sourceCloud, pair.targetCloud);
-        if (translations.length !== batch.length) throw new Error("Some transcript parts were not translated.");
-        // Persist each batch as soon as it succeeds, so a later batch's failure
-        // doesn't discard translations already paid for and received.
-        await db.transaction("rw", db.segments, db.syncOperations, async () => {
-          for (const [offset, segment] of batch.entries()) {
-            await db.segments.put({ ...segment, translatedText: translations[offset], updatedAt: Date.now() });
-            await queueSync("segment", segment.id, "upsert");
-          }
-        });
-        translatedCount += batch.length;
-      }
-      await loadSegments(active.id);
-      void runSync(user);
-      traceTranslation(`Manual translation saved for ${translatedCount} rows`);
-      setToast("Cloud translation complete");
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : "Cloud translation failed.";
-      traceTranslation(`Manual translation failed after ${translatedCount} of ${pending.length} rows — ${detail}`);
-      await loadSegments(active.id);
-      void runSync(user);
-      setToast(translatedCount ? `${detail} ${translatedCount} row(s) were saved before the failure; retry to finish the rest.` : detail);
-    } finally {
-      setCloudTranslating(false);
-    }
+    if (!pending.length) return setToast("All rows are already translated.");
+    pending.forEach((segment) => requestTranslation(segment, active.language));
+    setToast(`Translating ${pending.length} row(s) offline…`);
   }
-  function scheduleCloudTranslation(segment: TranscriptSegment, source: Language) {
-    requestAnimationFrame(() => {
-      window.setTimeout(() => queueCloudTranslation(segment, source), 0);
-    });
-  }
-  function queueCloudTranslation(segment: TranscriptSegment, source: Language) {
-    const pair = translationPairFor(source);
-    traceTranslation(`Queued row ${segment.sequence} with ${cloudProvider}/${cloudModel}`);
-    setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: `Queued for ${pair.targetCloud} translation…` } }));
-    const task = cloudTranslationQueue.current.then(async () => {
-      let lastError: unknown;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          traceTranslation(`Row ${segment.sequence}: attempt ${attempt + 1} started`);
-          setSegmentTranslationStatus((current) => ({
-            ...current,
-            [segment.id]: { message: attempt === 0 ? `Translating to ${pair.targetCloud}…` : "Retrying translation…" },
-          }));
-          const [translatedText] = await Promise.race([
-            translateWithCloud(cloudProvider, cloudModel, [segment.text], pair.sourceCloud, pair.targetCloud),
-            new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error("Translation timed out.")), 45_000)),
-          ]);
-          if (!translatedText) throw new Error("The provider returned an empty translation.");
-          await saveTranslation(segment.id, translatedText);
-          traceTranslation(`Row ${segment.sequence}: ${pair.targetCloud} translation saved`);
-          setSegmentTranslationStatus((current) => {
-            const next = { ...current };
-            delete next[segment.id];
-            return next;
-          });
-          return;
-        } catch (error) {
-          lastError = error;
-          traceTranslation(`Row ${segment.sequence}: attempt ${attempt + 1} failed — ${error instanceof Error ? error.message : "unknown error"}`);
-        }
-      }
-      const detail = lastError instanceof Error ? lastError.message : "Cloud translation failed.";
-      traceTranslation(`Row ${segment.sequence}: stopped after retry — manual retry available`);
-      setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: `Translation failed: ${detail}`, retryable: true } }));
-      setToast(detail);
-    });
-    cloudTranslationQueue.current = task.catch(() => undefined);
-  }
-  async function retryCloudTranslation(segment: TranscriptSegment) {
-    traceTranslation(`Manual retry requested for row ${segment.sequence}`);
-    const meeting = await db.meetings.get(segment.meetingId);
-    if (!meeting) {
-      setSegmentTranslationStatus((current) => ({ ...current, [segment.id]: { message: "Can't retry: the session this row belongs to is missing." } }));
-      return;
-    }
-    queueCloudTranslation(segment, meeting.language);
-  }
-  async function submitAuth(event: React.FormEvent) {
-    event.preventDefault();
-    setSignInState("working");
-    setSignInMessage("");
-    try {
-      if (authMode === "signin") {
-        const account = await signInWithPassword(email.trim(), password);
-        setUser(account);
-        setPassword("");
-        setSignInMessage("");
-        setToast("Signed in");
-        if (account) void runSync(account);
-      } else {
-        const { user: account, needsConfirmation } = await signUpWithPassword(email.trim(), password);
-        setPassword("");
-        if (needsConfirmation) {
-          setSignInMessage("Account created. Disable 'Confirm email' in Supabase Auth settings (or confirm the email) to sign in without an email service.");
-          setToast("Account created");
-        } else {
-          setUser(account);
-          setToast("Account created and signed in");
-          if (account) void runSync(account);
-        }
-      }
-    } catch (error) {
-      const text = error instanceof Error ? error.message : "Authentication failed.";
-      setSignInMessage(text);
-      setToast(text);
-    } finally {
-      setSignInState("idle");
-    }
-  }
-
-  const signOut = () => supabase?.auth.signOut();
   async function resetAppCache() {
     if (!window.confirm("Reset Roza's app cache and reload? Your saved sessions will stay on this device.")) return;
     setToast("Resetting app cache…");
@@ -1027,21 +803,11 @@ export default function App() {
                 ? "Runs locally on iOS, iPadOS, Android, and desktop. Downloads a ~35 MB language model once and caches it."
                 : "Uses the browser's built-in online speech service. Not supported in Chrome on iOS/iPadOS or Firefox."}
             </small>
-            {speechEngine === "tinyasr" && translationEngine === "local" && isIosDevice() && (
-              <small>Tip: On iPhone/iPad, Cloud AI translation is recommended alongside TinyASR to avoid low-memory reloads.</small>
+            {speechEngine === "tinyasr" && translationState !== "off" && isIosDevice() && (
+              <small>Tip: On iPhone, NLLB-200 uses less memory alongside TinyASR than Hy-MT3 1.8B.</small>
             )}
           </section>
-          <section className="translation-engine-setting">
-            <label>
-              Translation engine
-              <select value={translationEngine} onChange={(event) => selectTranslationEngine(event.target.value as TranslationEngine)}>
-                <option value="cloud">Cloud AI</option>
-                <option value="local">Local / offline AI</option>
-              </select>
-            </label>
-            <small>{translationEngine === "cloud" ? "Uses your selected cloud provider. The offline model is inactive." : "Runs only on this device. Cloud AI is inactive."}</small>
-          </section>
-          {translationEngine === "local" && <section className={`translation-panel ${persianModelSaved ? "translation-ready" : ""}`}>
+          <section className={`translation-panel ${persianModelSaved ? "translation-ready" : ""}`}>
             <div>
               <p className="eyebrow">Offline translation</p>
               <strong>Persian ↔ Swedish</strong>
@@ -1059,36 +825,13 @@ export default function App() {
               <option value="hy-mt3">{localModelMeta["hy-mt3"].label}</option>
               <option value="nllb">{localModelMeta.nllb.label}</option>
             </select>
-            <small>{localModelMeta[localModel].note}</small>
-          </section>}
-          {translationEngine === "cloud" && <section className="cloud-translation">
-            <div>
-              <p className="eyebrow">High-quality cloud translation</p>
-              <strong>Translate the current session</strong>
-            </div>
-            <div className="cloud-controls">
-              <select value={cloudProvider} onChange={(event) => {
-                const provider = event.target.value as CloudProvider;
-                const model = cloudModels[provider][0].value;
-                setCloudProvider(provider);
-                setCloudModel(model);
-                localStorage.setItem("roza-cloud-provider", provider);
-                localStorage.setItem("roza-cloud-model", model);
-              }}>
-                <option value="openrouter">OpenRouter</option>
-                <option value="openai">OpenAI / ChatGPT</option>
-                <option value="anthropic">Anthropic / Claude</option>
-                <option value="gemini">Google Gemini</option>
-              </select>
-              <select value={cloudModel} onChange={(event) => { setCloudModel(event.target.value); localStorage.setItem("roza-cloud-model", event.target.value); }}>
-                {cloudModels[cloudProvider].map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
-              </select>
-              <button type="button" onClick={() => void translateSessionWithCloud()} disabled={cloudTranslating}>
-                {cloudTranslating ? "Translating…" : !user ? "Sign in to use AI" : !active ? "Open a session to translate" : "Translate with AI"}
+            {translationState === "ready" && active && (
+              <button type="button" className="quiet" style={{ gridColumn: "1 / -1", width: "100%" }} onClick={translatePendingOffline}>
+                Translate untranslated rows
               </button>
-            </div>
-            <small>{!user ? "Sign in first so new transcript rows can be translated automatically." : !active ? "Select or create a session first." : "Each finalized transcript row is translated after it appears below."}</small>
-          </section>}
+            )}
+            <small>{localModelMeta[localModel].note}</small>
+          </section>
           <section className="diagnostics-setting">
             <label>
               <input type="checkbox" checked={showDiagnostics} onChange={(event) => {
@@ -1101,60 +844,8 @@ export default function App() {
           </section>
         </details>
         <div className="account-panel">
-          {supabase ? (
-            user ? (
-              <>
-                <span>{user.email}</span>
-                <button onClick={() => void signOut()}>Sign out</button>
-                <button className="quiet cache-reset" onClick={() => void resetAppCache()}>Reset app cache</button>
-              </>
-            ) : (
-              <>
-                <form onSubmit={submitAuth}>
-                  <input
-                    type="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="Email"
-                    autoComplete="email"
-                    required
-                  />
-                  <input
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Password"
-                    autoComplete={authMode === "signin" ? "current-password" : "new-password"}
-                    minLength={6}
-                    required
-                  />
-                  <button type="submit" disabled={signInState === "working"}>
-                    {signInState === "working"
-                      ? authMode === "signin"
-                        ? "Signing in…"
-                        : "Creating account…"
-                      : authMode === "signin"
-                        ? "Sign in"
-                        : "Create account"}
-                  </button>
-                </form>
-                <button
-                  type="button"
-                  className="quiet cache-reset"
-                  onClick={() => {
-                    setAuthMode((mode) => (mode === "signin" ? "signup" : "signin"));
-                    setSignInMessage("");
-                  }}
-                >
-                  {authMode === "signin" ? "Create an account" : "Already have an account? Sign in"}
-                </button>
-                {signInMessage && <p className="sign-in-message">{signInMessage}</p>}
-              </>
-            )
-          ) : (
-            <span>Cloud sync awaits Supabase setup.</span>
-          )}
-          <small>{syncState}</small>
+          <small>All sessions stay private on this device.</small>
+          <button className="quiet cache-reset" onClick={() => void resetAppCache()}>Reset app cache</button>
         </div>
       </aside>
       <section className="content">
@@ -1169,15 +860,6 @@ export default function App() {
           </button>
           <span className="topbar-title">{active ? active.title : "Roza"}</span>
           <div className="topbar-actions">
-            {user && (
-              <button
-                className="quiet sync-btn"
-                disabled={syncState === "Syncing"}
-                onClick={() => void runSync(user)}
-              >
-                {syncState === "Syncing" ? "Syncing…" : "Sync now"}
-              </button>
-            )}
             <label className="theme-select">
               <span className="sr-only">Theme</span>
               <select
@@ -1335,7 +1017,6 @@ export default function App() {
                       {!s.translatedText && segmentTranslationStatus[s.id] && (
                         <div className="translation-status">
                           <span>{segmentTranslationStatus[s.id].message}</span>
-                          {segmentTranslationStatus[s.id].retryable && <button type="button" onClick={() => void retryCloudTranslation(s)}>Retry</button>}
                         </div>
                       )}
                     </div>
@@ -1351,11 +1032,10 @@ export default function App() {
         ) : (
           <section className="empty-state">
             <div className="empty-state-icon" aria-hidden="true">🎙️</div>
-            <p className="eyebrow">Swedish and English live subtitles</p>
+            <p className="eyebrow">Swedish, English, and Persian live subtitles</p>
             <h2>Start a lesson when you are ready.</h2>
             <p className="empty-state-hint">
-              Your captions and transcript stay on this device, and sync privately
-              when you sign in.
+              Everything stays 100% private and offline on this device.
             </p>
             <button onClick={() => void createMeeting()}>New session</button>
           </section>

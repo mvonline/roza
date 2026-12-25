@@ -10,7 +10,6 @@
   },
   "dependencies": {
     "@huggingface/transformers": "^4.3.2",
-    "@supabase/supabase-js": "latest",
     "@vitejs/plugin-react": "latest",
     "dexie": "latest",
     "react": "latest",
