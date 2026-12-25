@@ -77,6 +77,8 @@ export default function App() {
   const [speechEngine, setSpeechEngine] = useState<SpeechEngine>(() => (localStorage.getItem("roza-speech-engine") as SpeechEngine) || "tinyasr");
   const [speechStatus, setSpeechStatus] = useState("");
   const [startingSpeech, setStartingSpeech] = useState(false);
+  const [transcriptOrder, setTranscriptOrder] = useState<"newest" | "oldest">(() => (localStorage.getItem("roza-transcript-order") as "newest" | "oldest") || "newest");
+  const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
   const [segmentTranslationStatus, setSegmentTranslationStatus] = useState<Record<string, SegmentTranslationStatus>>({});
   const [showDiagnostics, setShowDiagnostics] = useState(() => localStorage.getItem("roza-show-diagnostics") === "true");
   const recognizer = useRef<ReturnType<typeof createRecognizer>>(null);
@@ -871,6 +873,12 @@ export default function App() {
     localStorage.removeItem(translationLockKey);
     window.location.reload();
   }
+  const displayedSegments = transcriptOrder === "newest" ? [...segments].reverse() : segments;
+  function toggleTranscriptOrder() {
+    const next = transcriptOrder === "newest" ? "oldest" : "newest";
+    setTranscriptOrder(next);
+    localStorage.setItem("roza-transcript-order", next);
+  }
   const statusLabel: Record<Meeting["status"], string> = {
     recording: "Recording",
     paused: "Paused",
@@ -1133,7 +1141,7 @@ export default function App() {
                   : active.status}
               </p>
               <div className="caption">
-                {speechStatus || interim || "Press Start to show live subtitles."}
+                {speechStatus || interim || (active.status === "recording" ? "Listening…" : "Press Start to show live subtitles.")}
               </div>
             </div>
             {showDiagnostics && <>
@@ -1173,22 +1181,52 @@ export default function App() {
             </div>
             {message && <p className="message">{message}</p>}
             <div className="transcript">
-              <h2>Transcript</h2>
-              {segments.length ? (
-                segments.map((s) => (
-                  <article key={s.id}>
+              <div className="transcript-header">
+                <h2>
+                  Transcript
+                  {segments.length > 0 && <span className="transcript-count">{segments.length}</span>}
+                </h2>
+                {segments.length > 1 && (
+                  <button
+                    type="button"
+                    className="quiet sort-toggle"
+                    onClick={toggleTranscriptOrder}
+                  >
+                    {transcriptOrder === "newest" ? "↓ Newest first" : "↑ Oldest first"}
+                  </button>
+                )}
+              </div>
+              {displayedSegments.length ? (
+                displayedSegments.map((s) => (
+                  <article key={s.id} className="transcript-row">
+                    <span className="segment-num">#{s.sequence}</span>
                     <time>{clock(s.createdAt)}</time>
-                    <textarea
-                      value={s.text}
-                      onChange={(e) => void edit(s, e.target.value)}
-                    />
-                    {s.translatedText && <p className="translated-text" dir="rtl" lang="fa">{s.translatedText}</p>}
-                    {!s.translatedText && segmentTranslationStatus[s.id] && (
-                      <div className="translation-status">
-                        <span>{segmentTranslationStatus[s.id].message}</span>
-                        {segmentTranslationStatus[s.id].retryable && <button type="button" onClick={() => void retryCloudTranslation(s)}>Retry</button>}
-                      </div>
-                    )}
+                    <div className="segment-body">
+                      {editingSegmentId === s.id ? (
+                        <textarea
+                          autoFocus
+                          rows={Math.max(2, Math.ceil(s.text.length / 55))}
+                          value={s.text}
+                          onChange={(e) => void edit(s, e.target.value)}
+                          onBlur={() => setEditingSegmentId(null)}
+                        />
+                      ) : (
+                        <p
+                          className="segment-text"
+                          title="Tap to edit"
+                          onClick={() => setEditingSegmentId(s.id)}
+                        >
+                          {s.text}
+                        </p>
+                      )}
+                      {s.translatedText && <p className="translated-text" dir="rtl" lang="fa">{s.translatedText}</p>}
+                      {!s.translatedText && segmentTranslationStatus[s.id] && (
+                        <div className="translation-status">
+                          <span>{segmentTranslationStatus[s.id].message}</span>
+                          {segmentTranslationStatus[s.id].retryable && <button type="button" onClick={() => void retryCloudTranslation(s)}>Retry</button>}
+                        </div>
+                      )}
+                    </div>
                   </article>
                 ))
               ) : (

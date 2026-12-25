@@ -4,6 +4,11 @@ const MODEL_CACHE_NAME = "roza-tinyasr-v1";
 const HF_MODELS_BASE = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/";
 const VAD_FILE = "silero_vad.onnx";
 const BEAM_WIDTH = 1; // Greedy full-context pass (~20% faster in WASM)
+const MIN_SENTENCE_WORDS = 6;
+const MIN_SENTENCE_CHARS = 35;
+const MAX_SEGMENT_WORDS = 36;
+const MAX_SEGMENT_CHARS = 240;
+const SILENCE_FLUSH_MS = 2400;
 
 type ModelSpec = {
   file: string;
@@ -76,7 +81,10 @@ let exportsRef: TinyAsrExports | null = null;
 let vadBytes: Uint8Array | null = null;
 const loadedModels = new Map<string, number>();
 let activeSession = 0;
-let committedWordCount = 0;
+let flushedWordCount = 0;
+let pendingWords: TinyAsrWord[] = [];
+let latestPartialWords: TinyAsrWord[] = [];
+let silenceTimer: ReturnType<typeof setTimeout> | null = null;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
@@ -301,6 +309,61 @@ async function ensureModel(language: Language): Promise<{ ptr: number; spec: Mod
   return { ptr: modelPtr, spec };
 }
 
+function clearSilenceTimer() {
+  if (silenceTimer !== null) {
+    clearTimeout(silenceTimer);
+    silenceTimer = null;
+  }
+}
+
+function endsWithSentencePunctuation(text: string): boolean {
+  return /[.!?؟。…]["'”’)\]]*$/.test(text.trim());
+}
+
+function emitCurrentInterim() {
+  const combined = formatWords([...pendingWords, ...latestPartialWords]);
+  postMessage({ type: "interim", text: combined });
+}
+
+function flushPendingWords() {
+  clearSilenceTimer();
+  if (!pendingWords.length) return;
+  const text = formatWords(pendingWords);
+  flushedWordCount += pendingWords.length;
+  pendingWords = [];
+  if (text) {
+    postMessage({ type: "final", text });
+  }
+  emitCurrentInterim();
+}
+
+function maybeFlushPending(force = false) {
+  if (!pendingWords.length) return;
+  const text = formatWords(pendingWords);
+  const wordCount = pendingWords.length;
+
+  const isCompleteSentence =
+    endsWithSentencePunctuation(text) &&
+    (wordCount >= MIN_SENTENCE_WORDS || text.length >= MIN_SENTENCE_CHARS);
+  const isLongEnough =
+    wordCount >= MAX_SEGMENT_WORDS || text.length >= MAX_SEGMENT_CHARS;
+
+  if (force || isCompleteSentence || isLongEnough) {
+    flushPendingWords();
+    return;
+  }
+
+  // Schedule a silence-based flush only when no active partial speech is trailing.
+  clearSilenceTimer();
+  if (!latestPartialWords.length) {
+    silenceTimer = setTimeout(() => {
+      if (pendingWords.length && !latestPartialWords.length) {
+        flushPendingWords();
+      }
+    }, SILENCE_FLUSH_MS);
+  }
+}
+
 function handleEventsJson(rawJson: string) {
   if (!rawJson) return;
   let events: TinyAsrEvent[];
@@ -312,39 +375,52 @@ function handleEventsJson(rawJson: string) {
 
   for (const ev of events) {
     if (ev.type === "partial") {
-      const text = formatWords([...(ev.open ?? []), ...(ev.tail ?? [])]);
-      postMessage({ type: "interim", text });
+      latestPartialWords = [...(ev.open ?? []), ...(ev.tail ?? [])];
+      if (latestPartialWords.length) {
+        clearSilenceTimer();
+      } else if (pendingWords.length) {
+        maybeFlushPending(false);
+      }
+      emitCurrentInterim();
     } else if (ev.type === "commit") {
       const words = ev.words ?? [];
-      committedWordCount += words.length;
-      const text = formatWords(words);
-      if (text) {
-        postMessage({ type: "final", text });
+      if (words.length) {
+        pendingWords.push(...words);
       }
-      postMessage({ type: "interim", text: "" });
+      latestPartialWords = [];
+      maybeFlushPending(false);
+      emitCurrentInterim();
     } else if (ev.type === "replace") {
       const words = ev.words ?? [];
-      if (words.length > committedWordCount) {
-        const trailing = formatWords(words.slice(committedWordCount));
-        committedWordCount = words.length;
-        if (trailing) {
-          postMessage({ type: "final", text: trailing });
-        }
+      if (words.length > flushedWordCount) {
+        pendingWords = words.slice(flushedWordCount);
       }
-      postMessage({ type: "interim", text: "" });
+      latestPartialWords = [];
+      maybeFlushPending(false);
+      emitCurrentInterim();
     }
   }
 }
 
 function finishSession() {
-  if (!activeSession || !exportsRef) return;
+  clearSilenceTimer();
+  if (!activeSession || !exportsRef) {
+    pendingWords = [];
+    latestPartialWords = [];
+    flushedWordCount = 0;
+    return;
+  }
   try {
     const json = readCStr(exportsRef.tinyasr_session_finish(activeSession));
     handleEventsJson(json);
+    flushPendingWords();
   } finally {
     exportsRef.tinyasr_session_free(activeSession);
     activeSession = 0;
-    committedWordCount = 0;
+    flushedWordCount = 0;
+    pendingWords = [];
+    latestPartialWords = [];
+    postMessage({ type: "interim", text: "" });
   }
 }
 
@@ -381,7 +457,9 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         throw new Error(errMsg || "Could not start TinyASR recognition session.");
       }
       activeSession = session;
-      committedWordCount = 0;
+      flushedWordCount = 0;
+      pendingWords = [];
+      latestPartialWords = [];
       postMessage({ type: "started", language: msg.language });
       return;
     }

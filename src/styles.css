@@ -510,21 +510,22 @@ select { padding: .55rem .65rem; }
 .meeting-options input { flex: 1; min-width: 12rem; }
 
 .caption-card {
-  min-height: 10rem;
+  min-height: 8.5rem;
   display: grid;
   align-content: center;
-  gap: .75rem;
+  gap: .65rem;
   border-radius: var(--radius-xl);
   background: linear-gradient(155deg, var(--accent) 0%, var(--accent-strong) 100%);
   color: white;
-  padding: clamp(1.5rem, 5vw, 3rem);
+  padding: clamp(1.25rem, 4vw, 2.25rem);
   box-shadow: var(--shadow-lg);
 }
 .caption-card .eyebrow { color: rgba(255, 255, 255, .8); }
 .caption {
-  font-size: clamp(1.4rem, 4.5vw, 2.5rem);
-  line-height: 1.25;
+  font-size: clamp(1.15rem, 3.2vw, 1.85rem);
+  line-height: 1.4;
   font-weight: 550;
+  word-break: break-word;
 }
 .speech-debug {
   border: 1px solid var(--border);
@@ -592,23 +593,71 @@ select { padding: .55rem .65rem; }
 /* Transcript                                                              */
 /* ---------------------------------------------------------------------- */
 
-.transcript { margin-top: var(--space-2); counter-reset: row; }
-.transcript h2 { margin-bottom: .5rem; }
-.transcript article {
-  display: grid;
-  grid-template-columns: 2rem 4rem 1fr;
-  gap: .75rem;
-  border-top: 1px solid var(--border);
-  padding: .85rem 0;
-  counter-increment: row;
+.transcript { margin-top: var(--space-2); }
+.transcript-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: .75rem;
 }
-.transcript article::before {
-  content: counter(row);
-  color: var(--text-faint);
+.transcript-header h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  margin: 0;
+}
+.transcript-count {
+  font-size: .78rem;
+  font-weight: 700;
+  padding: .15rem .5rem;
+  border-radius: 999px;
+  background: var(--bg-sunken);
+  color: var(--text-muted);
+}
+.sort-toggle {
+  padding: .4rem .75rem;
   font-size: .8rem;
-  font-variant-numeric: tabular-nums;
+  font-weight: 600;
 }
-.transcript time { font-size: .8rem; color: var(--text-muted); }
+.transcript-row {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  align-items: baseline;
+  gap: .5rem .75rem;
+  border-top: 1px solid var(--border);
+  padding: .9rem .25rem;
+}
+.segment-num {
+  color: var(--text-faint);
+  font-size: .78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  min-width: 1.8rem;
+}
+.transcript time {
+  font-size: .78rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.segment-body {
+  display: grid;
+  gap: .45rem;
+  min-width: 0;
+}
+.segment-text {
+  margin: 0;
+  line-height: 1.6;
+  cursor: text;
+  padding: .2rem .35rem;
+  margin: -.2rem -.35rem;
+  border-radius: var(--radius-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+  transition: background .12s ease;
+}
+.segment-text:hover { background: var(--bg-sunken); }
 .transcript .empty {
   padding: var(--space-3);
   text-align: center;
@@ -618,26 +667,24 @@ select { padding: .55rem .65rem; }
 }
 
 textarea {
-  min-height: 3rem;
+  min-height: 3.5rem;
   width: 100%;
   resize: vertical;
-  border: 0;
-  background: transparent;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
   color: inherit;
-  line-height: 1.55;
+  line-height: 1.6;
   border-radius: var(--radius-sm);
-  padding: .15rem .3rem;
+  padding: .45rem .55rem;
 }
-textarea:hover { background: var(--bg-sunken); }
 
 .translated-text {
-  grid-column: 2 / -1;
   margin: 0;
   color: var(--accent-strong);
-  line-height: 1.7;
+  line-height: 1.75;
+  padding-top: .15rem;
 }
 .translation-status {
-  grid-column: 2 / -1;
   margin: 0;
   color: var(--text-muted);
   font-size: .8rem;
@@ -720,6 +767,11 @@ textarea:hover { background: var(--bg-sunken); }
   .record-btn, .pause-btn, .controls-primary .quiet { width: 100%; }
   .meeting-options { flex-direction: column; align-items: stretch; }
   .meeting-options select, .meeting-options input { width: 100%; }
+  .transcript-row {
+    grid-template-columns: auto 1fr;
+    gap: .3rem .5rem;
+  }
+  .segment-body { grid-column: 1 / -1; }
 }
 
 @media (min-width: 961px) and (max-width: 1180px) {
