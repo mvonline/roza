@@ -68,11 +68,13 @@ async function loadTranslator(model: LocalTranslationModel): Promise<LoadedEngin
     if (model === "hy-mt3") {
       const gpu = (navigator as NavigatorWithGpu).gpu;
       const adapter = gpu ? await gpu.requestAdapter().catch(() => null) : null;
-      const device = adapter ? "webgpu" : "wasm";
-      const dtype = adapter?.features?.has("shader-f16") ? "q4f16" : "q4";
+      if (!adapter) {
+        throw new Error("Tencent Hy-MT3 1.8B requires WebGPU to avoid high browser RAM usage. Switch to NLLB-200 600M for this device.");
+      }
+      const dtype = adapter.features?.has("shader-f16") ? "q4f16" : "q4";
 
       const pipe = await pipeline("text-generation", "jiangzhuo9357/Hy-MT3-1.8B-ONNX", {
-        device,
+        device: "webgpu",
         dtype,
         progress_callback,
       });

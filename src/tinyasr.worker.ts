@@ -195,7 +195,9 @@ async function fetchCachedBytes(
       loaded += value.byteLength;
       onProgress(loaded, total);
     }
-    buffer = await new Blob(chunks as BlobPart[]).arrayBuffer();
+    const blob = new Blob(chunks as BlobPart[]);
+    chunks.length = 0;
+    buffer = await blob.arrayBuffer();
   } else {
     buffer = await response.arrayBuffer();
   }
@@ -204,7 +206,7 @@ async function fetchCachedBytes(
     try {
       await cache.put(
         url,
-        new Response(buffer.slice(0), {
+        new Response(buffer, {
           headers: { "Content-Type": "application/octet-stream" },
         }),
       );
@@ -506,7 +508,10 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
     }
 
     if (msg.type === "audio") {
-      if (!activeSession || !exportsRef) return;
+      if (!activeSession || !exportsRef) {
+        postMessage({ type: "ack" });
+        return;
+      }
       sessionSamples += msg.pcm.length;
       const json = readCStr(
         withPcm(msg.pcm, (ptr) => exportsRef!.tinyasr_session_push(activeSession, ptr, msg.pcm.length)),
@@ -522,6 +527,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
       if (softReady || hardReady) {
         rotateSession();
       }
+      postMessage({ type: "ack" });
       return;
     }
 

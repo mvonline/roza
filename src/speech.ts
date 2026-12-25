@@ -100,6 +100,7 @@ type TinyAsrWorkerMessage =
   | { type: "started"; language: Language }
   | { type: "interim"; text: string }
   | { type: "final"; text: string }
+  | { type: "ack" }
   | { type: "stopped" }
   | { type: "error"; message: string };
 
@@ -148,6 +149,7 @@ export async function startTinyAsrSession({
   const wasmBaseUrl = new URL(`${import.meta.env.BASE_URL}tinyasr/`, window.location.origin).toString();
   let stopped = false;
   let capture: AudioCaptureHandle | null = null;
+  let inFlightChunks = 0;
 
   const stopPromise = {
     resolve: null as (() => void) | null,
@@ -155,7 +157,9 @@ export async function startTinyAsrSession({
 
   const handleWorkerMessage = (event: MessageEvent<TinyAsrWorkerMessage>) => {
     const msg = event.data;
-    if (msg.type === "status") {
+    if (msg.type === "ack") {
+      inFlightChunks = Math.max(0, inFlightChunks - 1);
+    } else if (msg.type === "status") {
       onStatus?.(msg.message);
       onEvent?.(msg.message);
     } else if (msg.type === "progress") {
@@ -218,7 +222,8 @@ export async function startTinyAsrSession({
     capture = await startAudioCapture({
       audioContext,
       onChunk: (pcm) => {
-        if (!stopped) {
+        if (!stopped && inFlightChunks < 12) {
+          inFlightChunks += 1;
           worker.postMessage({ type: "audio", pcm }, [pcm.buffer]);
         }
       },

@@ -112,6 +112,7 @@ export default function App() {
   const meetingSaveInFlight = useRef<Promise<void>>(Promise.resolve());
   const pausingRecordings = useRef<Promise<void> | null>(null);
   const pauseOpenRecordingsRef = useRef<(reason: string) => Promise<void>>(async () => undefined);
+  const idleAsrTimer = useRef<number | null>(null);
   const restartAttempts = useRef(0);
   const maxRestartAttempts = 8;
 
@@ -211,6 +212,7 @@ export default function App() {
     localStorage.setItem("roza-theme", theme);
   }, [theme]);
   useEffect(() => () => {
+    if (idleAsrTimer.current !== null) window.clearTimeout(idleAsrTimer.current);
     void tinyAsr.current?.stop().catch(() => undefined);
     tinyAsr.current = null;
     terminateTinyAsrWorker();
@@ -281,6 +283,14 @@ export default function App() {
     }
     setSpeechEngine(engine);
     localStorage.setItem("roza-speech-engine", engine);
+  }
+  function disableTranslation() {
+    translationWorker.current?.terminate();
+    translationWorker.current = null;
+    setTranslationState("off");
+    setTranslationProgress(0);
+    releaseTranslationLock();
+    setToast("Translation model unloaded from memory");
   }
   function selectLocalModel(model: LocalTranslationModel) {
     if (model === localModel) return;
@@ -494,6 +504,10 @@ export default function App() {
     }
 
     if (speechEngine === "tinyasr") {
+      if (idleAsrTimer.current !== null) {
+        window.clearTimeout(idleAsrTimer.current);
+        idleAsrTimer.current = null;
+      }
       if (!hasTinyAsrSupport()) {
         traceSpeech("Stopped: TinyASR browser requirements unavailable");
         return setMessage("Offline TinyASR is unavailable in this browser. Switch to Browser speech in Settings or update your browser.");
@@ -588,7 +602,21 @@ export default function App() {
       await session.stop().catch(() => undefined);
     }
     if (status === "complete") {
+      if (idleAsrTimer.current !== null) {
+        window.clearTimeout(idleAsrTimer.current);
+        idleAsrTimer.current = null;
+      }
       terminateTinyAsrWorker();
+    } else if (speechEngine === "tinyasr") {
+      // If paused for 20s, release the WASM worker RAM back to the OS (reloads fast from local cache).
+      if (idleAsrTimer.current !== null) window.clearTimeout(idleAsrTimer.current);
+      idleAsrTimer.current = window.setTimeout(() => {
+        if (!tinyAsr.current) {
+          terminateTinyAsrWorker();
+          traceSpeech("TinyASR worker unloaded after idle pause to free RAM");
+        }
+        idleAsrTimer.current = null;
+      }, 20_000);
     }
     setStartingSpeech(false);
     setSpeechStatus("");
@@ -819,6 +847,11 @@ export default function App() {
             <button type="button" onClick={() => void enableTranslation()} disabled={translationState !== "off"}>
               {translationState === "loading" ? `Downloading ${translationProgress}%` : translationState === "ready" ? "✓ Model active" : persianModelSaved ? "Activate model" : `Download (${localModelMeta[localModel].sizeHint})`}
             </button>
+            {translationState !== "off" && (
+              <button type="button" className="quiet" style={{ gridColumn: "1 / -1", width: "100%" }} onClick={disableTranslation}>
+                Unload model (free RAM)
+              </button>
+            )}
             <select
               aria-label="Local translation model"
               style={{ gridColumn: "1 / -1", fontSize: ".78rem" }}
