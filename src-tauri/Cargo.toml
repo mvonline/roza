@@ -1,0 +1,27 @@
+[package]
+name = "roza"
+version = "0.2.0"
+description = "Roza offline live transcription and translation"
+authors = ["Roza"]
+edition = "2021"
+
+[lib]
+name = "roza_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+tinyasr = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

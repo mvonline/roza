@@ -3,6 +3,10 @@ import type { Language } from "./types";
 
 export type SpeechEngine = "tinyasr" | "browser";
 
+export function isTauriRuntime() {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
 type ResultItem = { transcript: string };
 type ResultList = { length: number; [index: number]: { isFinal: boolean; 0: ResultItem } };
 type RecognitionEvent = { resultIndex: number; results: ResultList };
@@ -31,6 +35,9 @@ export function hasSpeechRecognition() {
 }
 
 export function hasTinyAsrSupport() {
+  if (isTauriRuntime()) {
+    return Boolean(navigator.mediaDevices?.getUserMedia);
+  }
   return (
     typeof WebAssembly !== "undefined" &&
     typeof Worker !== "undefined" &&
@@ -114,6 +121,10 @@ function getTinyAsrWorker(): Worker {
 }
 
 export function terminateTinyAsrWorker() {
+  if (isTauriRuntime()) {
+    void import("@tauri-apps/api/core").then(({ invoke }) => invoke("asr_unload")).catch(() => undefined);
+    return;
+  }
   if (sharedWorker) {
     sharedWorker.terminate();
     sharedWorker = null;
@@ -135,6 +146,83 @@ type StartTinyAsrOptions = {
   onEvent?: (event: string) => void;
 };
 
+async function startNativeTauriAsrSession({
+  language,
+  audioContext,
+  onStatus,
+  onInterim,
+  onFinal,
+  onInterrupted,
+  onError,
+  onEvent,
+}: StartTinyAsrOptions): Promise<TinyAsrSession> {
+  const [{ invoke }, { listen }] = await Promise.all([
+    import("@tauri-apps/api/core"),
+    import("@tauri-apps/api/event"),
+  ]);
+
+  let stopped = false;
+  let capture: AudioCaptureHandle | null = null;
+  const unlisteners: Array<() => void> = [];
+
+  try {
+    unlisteners.push(
+      await listen<string>("asr-status", (e) => {
+        if (!stopped) onStatus?.(e.payload);
+      }),
+      await listen<string>("asr-interim", (e) => {
+        if (!stopped) onInterim(e.payload);
+      }),
+      await listen<string>("asr-final", (e) => {
+        onFinal(e.payload);
+      }),
+      await listen<string>("asr-event", (e) => {
+        onEvent?.(e.payload);
+      }),
+      await listen<string>("asr-error", (e) => {
+        if (!stopped) onError(e.payload);
+      }),
+    );
+
+    await invoke("asr_start", { language });
+
+    capture = await startAudioCapture({
+      audioContext,
+      onChunk: (pcm) => {
+        if (!stopped) {
+          // Transfer raw Float32Array bytes directly over Tauri v2 binary IPC (no JSON overhead).
+          const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+          void invoke("asr_push_audio", bytes).catch(() => undefined);
+        }
+      },
+      onInterrupted: (reason) => {
+        if (!stopped) onInterrupted(reason);
+      },
+      onEvent,
+    });
+  } catch (error) {
+    stopped = true;
+    await invoke("asr_stop").catch(() => undefined);
+    unlisteners.forEach((fn) => fn());
+    throw error;
+  }
+
+  onStatus?.("");
+
+  return {
+    stop: async () => {
+      if (stopped) return;
+      stopped = true;
+      if (capture) {
+        await capture.stop();
+        capture = null;
+      }
+      await invoke("asr_stop").catch(() => undefined);
+      unlisteners.forEach((fn) => fn());
+    },
+  };
+}
+
 export async function startTinyAsrSession({
   language,
   audioContext,
@@ -145,6 +233,18 @@ export async function startTinyAsrSession({
   onError,
   onEvent,
 }: StartTinyAsrOptions): Promise<TinyAsrSession> {
+  if (isTauriRuntime()) {
+    return startNativeTauriAsrSession({
+      language,
+      audioContext,
+      onStatus,
+      onInterim,
+      onFinal,
+      onInterrupted,
+      onError,
+      onEvent,
+    });
+  }
   const worker = getTinyAsrWorker();
   const wasmBaseUrl = new URL(`${import.meta.env.BASE_URL}tinyasr/`, window.location.origin).toString();
   let stopped = false;
