@@ -1,4 +1,7 @@
+import { startAudioCapture, unlockAudioContext, type AudioCaptureHandle } from "./audio-capture";
 import type { Language } from "./types";
+
+export type SpeechEngine = "tinyasr" | "browser";
 
 type ResultItem = { transcript: string };
 type ResultList = { length: number; [index: number]: { isFinal: boolean; 0: ResultItem } };
@@ -20,9 +23,25 @@ type Recognition = {
 };
 type RecognitionCtor = new () => Recognition;
 
+export { unlockAudioContext };
+
 export function hasSpeechRecognition() {
   const browser = window as typeof window & { SpeechRecognition?: RecognitionCtor; webkitSpeechRecognition?: RecognitionCtor };
   return Boolean(browser.SpeechRecognition || browser.webkitSpeechRecognition);
+}
+
+export function hasTinyAsrSupport() {
+  return (
+    typeof WebAssembly !== "undefined" &&
+    typeof Worker !== "undefined" &&
+    typeof DecompressionStream !== "undefined" &&
+    Boolean(navigator.mediaDevices?.getUserMedia)
+  );
+}
+
+export function isIosDevice() {
+  const ua = navigator.userAgent;
+  return /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
 }
 
 export function permissionSettingsHint() {
@@ -72,4 +91,175 @@ export function createRecognizer(language: Language, onInterim: (text: string) =
   recognition.onspeechstart = () => onEvent?.("Speech detected");
   recognition.onspeechend = () => onEvent?.("Speech ended");
   return recognition;
+}
+
+type TinyAsrWorkerMessage =
+  | { type: "status"; message: string }
+  | { type: "progress"; percent: number; message: string }
+  | { type: "event"; event: string }
+  | { type: "started"; language: Language }
+  | { type: "interim"; text: string }
+  | { type: "final"; text: string }
+  | { type: "stopped" }
+  | { type: "error"; message: string };
+
+let sharedWorker: Worker | null = null;
+
+function getTinyAsrWorker(): Worker {
+  if (!sharedWorker) {
+    sharedWorker = new Worker(new URL("./tinyasr.worker.ts", import.meta.url), { type: "module" });
+  }
+  return sharedWorker;
+}
+
+export function terminateTinyAsrWorker() {
+  if (sharedWorker) {
+    sharedWorker.terminate();
+    sharedWorker = null;
+  }
+}
+
+export type TinyAsrSession = {
+  stop: () => Promise<void>;
+};
+
+type StartTinyAsrOptions = {
+  language: Language;
+  audioContext?: AudioContext | null;
+  onStatus?: (message: string) => void;
+  onInterim: (text: string) => void;
+  onFinal: (text: string) => void;
+  onInterrupted: (reason: string) => void;
+  onError: (message: string) => void;
+  onEvent?: (event: string) => void;
+};
+
+export async function startTinyAsrSession({
+  language,
+  audioContext,
+  onStatus,
+  onInterim,
+  onFinal,
+  onInterrupted,
+  onError,
+  onEvent,
+}: StartTinyAsrOptions): Promise<TinyAsrSession> {
+  const worker = getTinyAsrWorker();
+  const wasmBaseUrl = new URL(`${import.meta.env.BASE_URL}tinyasr/`, window.location.origin).toString();
+  let stopped = false;
+  let capture: AudioCaptureHandle | null = null;
+
+  const stopPromise = {
+    resolve: null as (() => void) | null,
+  };
+
+  const handleWorkerMessage = (event: MessageEvent<TinyAsrWorkerMessage>) => {
+    const msg = event.data;
+    if (msg.type === "status") {
+      onStatus?.(msg.message);
+      onEvent?.(msg.message);
+    } else if (msg.type === "progress") {
+      onStatus?.(msg.message);
+    } else if (msg.type === "event") {
+      onEvent?.(msg.event);
+    } else if (msg.type === "interim") {
+      if (!stopped) onInterim(msg.text);
+    } else if (msg.type === "final") {
+      onFinal(msg.text);
+    } else if (msg.type === "stopped") {
+      stopPromise.resolve?.();
+      stopPromise.resolve = null;
+    } else if (msg.type === "error") {
+      onEvent?.(`TinyASR error: ${msg.message}`);
+      onError(msg.message);
+    }
+  };
+
+  const handleWorkerError = (event: ErrorEvent) => {
+    onError(event.message || "Offline speech worker crashed.");
+  };
+
+  // Wait for the WASM engine + language model to initialize before opening the microphone.
+  await new Promise<void>((resolve, reject) => {
+    const onBootMessage = (event: MessageEvent<TinyAsrWorkerMessage>) => {
+      const msg = event.data;
+      if (msg.type === "status") {
+        onStatus?.(msg.message);
+        onEvent?.(msg.message);
+      } else if (msg.type === "progress") {
+        onStatus?.(msg.message);
+      } else if (msg.type === "event") {
+        onEvent?.(msg.event);
+      } else if (msg.type === "started") {
+        cleanupBoot();
+        resolve();
+      } else if (msg.type === "error") {
+        cleanupBoot();
+        reject(new Error(msg.message));
+      }
+    };
+    const onBootError = (event: ErrorEvent) => {
+      cleanupBoot();
+      reject(new Error(event.message || "Could not start offline speech engine."));
+    };
+    const cleanupBoot = () => {
+      worker.removeEventListener("message", onBootMessage);
+      worker.removeEventListener("error", onBootError);
+    };
+    worker.addEventListener("message", onBootMessage);
+    worker.addEventListener("error", onBootError);
+    worker.postMessage({ type: "start", language, wasmBaseUrl });
+  });
+
+  worker.addEventListener("message", handleWorkerMessage);
+  worker.addEventListener("error", handleWorkerError);
+
+  try {
+    capture = await startAudioCapture({
+      audioContext,
+      onChunk: (pcm) => {
+        if (!stopped) {
+          worker.postMessage({ type: "audio", pcm }, [pcm.buffer]);
+        }
+      },
+      onInterrupted: (reason) => {
+        if (!stopped) {
+          onInterrupted(reason);
+        }
+      },
+      onEvent,
+    });
+  } catch (error) {
+    stopped = true;
+    worker.postMessage({ type: "stop" });
+    worker.removeEventListener("message", handleWorkerMessage);
+    worker.removeEventListener("error", handleWorkerError);
+    throw error;
+  }
+
+  onStatus?.("");
+
+  return {
+    stop: async () => {
+      if (stopped) return;
+      stopped = true;
+      if (capture) {
+        await capture.stop();
+        capture = null;
+      }
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          stopPromise.resolve = null;
+          resolve();
+        }, 3000);
+        stopPromise.resolve = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        worker.postMessage({ type: "stop" });
+      });
+      worker.removeEventListener("message", handleWorkerMessage);
+      worker.removeEventListener("error", handleWorkerError);
+    },
+  };
 }

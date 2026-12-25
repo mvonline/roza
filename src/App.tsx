@@ -1,7 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { User } from "@supabase/supabase-js";
 import { db, normalize, queueSync, rebuildMeetingSearch } from "./db";
-import { createRecognizer, hasSpeechRecognition, permissionSettingsHint, requestMicrophoneAccess, speechErrorMessage } from "./speech";
+import {
+  createRecognizer,
+  hasSpeechRecognition,
+  hasTinyAsrSupport,
+  isIosDevice,
+  permissionSettingsHint,
+  requestMicrophoneAccess,
+  speechErrorMessage,
+  startTinyAsrSession,
+  terminateTinyAsrWorker,
+  unlockAudioContext,
+  type SpeechEngine,
+  type TinyAsrSession,
+} from "./speech";
 import { currentUser, sendSignInLink, supabase, sync, translateWithCloud, verifySignInCode, type CloudProvider } from "./supabase";
 import type { Language, Meeting, TranscriptSegment } from "./types";
 
@@ -61,9 +74,13 @@ export default function App() {
   const [cloudModel, setCloudModel] = useState(() => localStorage.getItem("roza-cloud-model") || "openrouter/free");
   const [cloudTranslating, setCloudTranslating] = useState(false);
   const [translationEngine, setTranslationEngine] = useState<TranslationEngine>(() => (localStorage.getItem("roza-translation-engine") as TranslationEngine) || "cloud");
+  const [speechEngine, setSpeechEngine] = useState<SpeechEngine>(() => (localStorage.getItem("roza-speech-engine") as SpeechEngine) || "tinyasr");
+  const [speechStatus, setSpeechStatus] = useState("");
+  const [startingSpeech, setStartingSpeech] = useState(false);
   const [segmentTranslationStatus, setSegmentTranslationStatus] = useState<Record<string, SegmentTranslationStatus>>({});
   const [showDiagnostics, setShowDiagnostics] = useState(() => localStorage.getItem("roza-show-diagnostics") === "true");
   const recognizer = useRef<ReturnType<typeof createRecognizer>>(null);
+  const tinyAsr = useRef<TinyAsrSession | null>(null);
   const activeRef = useRef<string | null>(null);
   const stopped = useRef(false);
   const recognitionStarting = useRef(false);
@@ -164,6 +181,13 @@ export default function App() {
       recognitionStarting.current = false;
       recognizer.current?.stop();
       recognizer.current = null;
+      if (tinyAsr.current) {
+        const session = tinyAsr.current;
+        tinyAsr.current = null;
+        await session.stop().catch(() => undefined);
+      }
+      setStartingSpeech(false);
+      setSpeechStatus("");
       setInterim("");
       const recordings = await db.meetings.where("status").equals("recording").filter((meeting) => !meeting.deletedAt).toArray();
       if (!recordings.length) return;
@@ -197,6 +221,9 @@ export default function App() {
     localStorage.setItem("roza-theme", theme);
   }, [theme]);
   useEffect(() => () => {
+    void tinyAsr.current?.stop().catch(() => undefined);
+    tinyAsr.current = null;
+    terminateTinyAsrWorker();
     translationWorker.current?.terminate();
     const lock = localStorage.getItem(translationLockKey);
     if (lock && JSON.parse(lock).tabId === tabId.current) localStorage.removeItem(translationLockKey);
@@ -283,6 +310,15 @@ export default function App() {
     }
     setTranslationEngine(engine);
     localStorage.setItem("roza-translation-engine", engine);
+  }
+  function selectSpeechEngine(engine: SpeechEngine) {
+    if (engine === "browser") {
+      void tinyAsr.current?.stop().catch(() => undefined);
+      tinyAsr.current = null;
+      terminateTinyAsrWorker();
+    }
+    setSpeechEngine(engine);
+    localStorage.setItem("roza-speech-engine", engine);
   }
   async function enableTranslation() {
     if (translationState !== "off") return;
@@ -493,17 +529,80 @@ export default function App() {
     }
   }
   async function start() {
-    traceSpeech("Start pressed");
-    if (!active) {
-      traceSpeech("Stopped: no active session");
+    traceSpeech(`Start pressed (${speechEngine})`);
+    if (!active || startingSpeech) {
+      traceSpeech("Stopped: no active session or already starting");
       return;
     }
+
+    if (speechEngine === "tinyasr") {
+      if (!hasTinyAsrSupport()) {
+        traceSpeech("Stopped: TinyASR browser requirements unavailable");
+        return setMessage("Offline TinyASR is unavailable in this browser. Switch to Browser speech in Settings or update your browser.");
+      }
+
+      // Unlock AudioContext synchronously inside the user tap so iOS/iPadOS Safari allows audio capture.
+      const unlockedCtx = unlockAudioContext();
+      stopped.current = false;
+      setStartingSpeech(true);
+      setMessage("");
+      setSpeechStatus("Starting offline speech engine…");
+
+      try {
+        const session = await startTinyAsrSession({
+          language: active.language,
+          audioContext: unlockedCtx,
+          onStatus: (statusText) => setSpeechStatus(statusText),
+          onInterim: (text) => setInterim(text),
+          onFinal: (text) => void saveFinal(text),
+          onInterrupted: (reason) => {
+            traceSpeech(`TinyASR interrupted: ${reason}`);
+            setMessage(reason);
+            void stop("paused");
+          },
+          onError: (err) => {
+            traceSpeech(`TinyASR error: ${err}`);
+            setMessage(err);
+            void stop("paused");
+          },
+          onEvent: traceSpeech,
+        });
+
+        if (stopped.current) {
+          await session.stop();
+          return;
+        }
+
+        tinyAsr.current = session;
+        await saveMeeting({ status: "recording", startedAt: active.startedAt || Date.now() });
+        traceSpeech("Session marked as recording (TinyASR)");
+      } catch (error) {
+        if (unlockedCtx && unlockedCtx.state !== "closed") {
+          void unlockedCtx.close().catch(() => undefined);
+        }
+        const errName = error instanceof Error ? error.name : "";
+        const errText = error instanceof Error ? error.message : "Could not start offline transcription.";
+        traceSpeech(`TinyASR start failed: ${errName || errText}`);
+        if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
+          setMessage(permissionSettingsHint());
+        } else if (errName === "NotFoundError") {
+          setMessage("No microphone is available. Disconnect Bluetooth audio and try again.");
+        } else {
+          setMessage(errText);
+        }
+      } finally {
+        setStartingSpeech(false);
+        setSpeechStatus("");
+      }
+      return;
+    }
+
     if (!hasSpeechRecognition()) {
       traceSpeech("Stopped: speech recognition API unavailable");
       return setMessage(
         /CriOS/.test(navigator.userAgent)
-          ? "Chrome on iPhone/iPad does not provide reliable live transcription. Open Roza in Safari and allow the microphone."
-          : "Live transcription is unavailable in this browser. Try Safari on iPhone/iPad, or Chrome on Android/desktop.",
+          ? "Chrome on iPhone/iPad does not provide reliable live transcription. Switch to TinyASR in Settings or open Roza in Safari."
+          : "Live transcription is unavailable in this browser. Switch to TinyASR in Settings.",
       );
     }
     try {
@@ -525,6 +624,13 @@ export default function App() {
     recognitionStarting.current = false;
     recognizer.current?.stop();
     recognizer.current = null;
+    if (tinyAsr.current) {
+      const session = tinyAsr.current;
+      tinyAsr.current = null;
+      await session.stop().catch(() => undefined);
+    }
+    setStartingSpeech(false);
+    setSpeechStatus("");
     setInterim("");
     await saveMeeting({
       status,
@@ -584,6 +690,13 @@ export default function App() {
     stopped.current = true;
     recognizer.current?.stop();
     recognizer.current = null;
+    if (tinyAsr.current) {
+      const session = tinyAsr.current;
+      tinyAsr.current = null;
+      await session.stop().catch(() => undefined);
+    }
+    setStartingSpeech(false);
+    setSpeechStatus("");
     setActiveId(null);
     await loadMeetings();
     if (user) void runSync(user);
@@ -833,6 +946,23 @@ export default function App() {
           <summary>Settings</summary>
           <section className="translation-engine-setting">
             <label>
+              Transcription engine
+              <select value={speechEngine} disabled={active?.status === "recording" || startingSpeech} onChange={(event) => selectSpeechEngine(event.target.value as SpeechEngine)}>
+                <option value="tinyasr">TinyASR (Offline / All devices)</option>
+                <option value="browser">Browser speech (Web Speech API)</option>
+              </select>
+            </label>
+            <small>
+              {speechEngine === "tinyasr"
+                ? "Runs locally on iOS, iPadOS, Android, and desktop. Downloads a ~35 MB language model once and caches it."
+                : "Uses the browser's built-in online speech service. Not supported in Chrome on iOS/iPadOS or Firefox."}
+            </small>
+            {speechEngine === "tinyasr" && translationEngine === "local" && isIosDevice() && (
+              <small>Tip: On iPhone/iPad, Cloud AI translation is recommended alongside TinyASR to avoid low-memory reloads.</small>
+            )}
+          </section>
+          <section className="translation-engine-setting">
+            <label>
               Translation engine
               <select value={translationEngine} onChange={(event) => selectTranslationEngine(event.target.value as TranslationEngine)}>
                 <option value="cloud">Cloud AI</option>
@@ -974,6 +1104,7 @@ export default function App() {
             <div className="meeting-options">
               <select
                 value={active.language}
+                disabled={active.status === "recording" || startingSpeech}
                 onChange={(e) =>
                   void saveMeeting({ language: e.target.value as Language })
                 }
@@ -1002,7 +1133,7 @@ export default function App() {
                   : active.status}
               </p>
               <div className="caption">
-                {interim || "Press Start to show live subtitles."}
+                {speechStatus || interim || "Press Start to show live subtitles."}
               </div>
             </div>
             {showDiagnostics && <>
@@ -1024,9 +1155,9 @@ export default function App() {
                     <span className="btn-icon">⏸</span> Pause
                   </button>
                 ) : (
-                  <button className="record-btn" onClick={() => void start()}>
+                  <button className="record-btn" onClick={() => void start()} disabled={startingSpeech}>
                     <span className="btn-icon">●</span>
-                    {active.status === "complete" ? "Resume" : "Start"}
+                    {startingSpeech ? "Loading…" : active.status === "complete" ? "Resume" : "Start"}
                   </button>
                 )}
                 <button className="quiet" onClick={() => void stop("complete")}>
